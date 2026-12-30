@@ -100,11 +100,11 @@ function recipeArgs(recipe) {
   for (const [k, v] of Object.entries(recipe.defs)) args.push("-D", `${k}=${v}`);
   return args;
 }
-function webWgsl(name, { code, stage }) {
+async function webWgsl(name, { code, stage }) {
   const dir = mkdtempSync(join(tmpdir(), "liz-wgsl-"));
   const w = join(dir, `${name}.wgsl`);
   try {
-    run(TOOLS.slangc, [...recipeArgs(code), "-target", "wgsl", "-entry", "main", "-stage", stage, "-warnings-as-errors", "all", ...SLANG_OPT, "-o", w]);
+    await slangc( [...recipeArgs(code), "-target", "wgsl", "-entry", "main", "-stage", stage, "-warnings-as-errors", "all", ...SLANG_OPT, "-o", w]);
     return readFileSync(w, "utf8");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
@@ -173,6 +173,15 @@ function run(cmd, args, input) {
   try { return execFileSync(cmd, args, { encoding: "utf8", maxBuffer: 1 << 28, ...(input === undefined ? { stdio: ["ignore", "pipe", "pipe"] } : { input, stdio: ["pipe", "pipe", "pipe"] }) }); }
   catch (e) { const err = new Error(`${cmd.split("/").pop()} ${args.join(" ")}: ${(e.stderr || e.stdout || e.message).toString().trim().split("\n").slice(0, 12).join("\n")}`); err.tool = true; throw err; }
 }
+// ai: slangc run without blocking, so pool() keeps a compile a core in flight; a failure is the tool's (e.tool)
+function slangc(args) {
+  return new Promise((ok, no) => execFile(TOOLS.slangc, args, { encoding: "utf8", maxBuffer: 1 << 28 }, (e, out, err) => {
+    if (!e) return ok();
+    const x = new Error(`slangc ${args.join(" ")}: ${(err || out || e.message).toString().trim().split("\n").slice(0, 12).join("\n")}`);
+    x.tool = true;
+    no(x);
+  }));
+}
 
 // ai: A module's recipe (the host's: { src, defs }) to SPIR-V 1.3 (the host's Vulkan 1.1 floor), a compute entry `main`, every
 // ai: warning an error: compiled, then named (fixed: the sender's send_<k>; else 16 hex of its recipe's key and its
@@ -180,11 +189,11 @@ function run(cmd, args, input) {
 // ai: compiling it again read).
 // ai: slangc validates its SPIR-V with its own SPIRV-Tools (the NDK's spirv-val predates Slang's source-language
 // ai: operand); a workgroup variable has no initializer (Slang zeroes none).
-function compileRecipe(key, recipe, fixed = null) {
+async function compileRecipe(key, recipe, fixed = null) {
   const tmp = mkdtempSync(join(tmpdir(), "liz-mod-"));
   try {
     const spvTmp = join(tmp, "m.spv");
-    const c = slangSpv(recipeArgs(recipe), spvTmp, fixed ?? recipe.src);
+    const c = await slangSpv(recipeArgs(recipe), spvTmp, fixed ?? recipe.src);
     const bytes = readFileSync(spvTmp);
     const name = fixed ?? createHash("sha256").update(key).update(bytes).digest("hex").slice(0, 16);
     put(new URL(`spv/${name}.spv`, OUT), bytes);
@@ -195,11 +204,11 @@ function compileRecipe(key, recipe, fixed = null) {
 // ai: a Slang source (slangc's arguments up to the target: a recipe's, or an engine shader's file) to SPIR-V at spv, its
 // ai: capabilities held to the Adreno's (stripCaps); its parameters' Vulkan bindings from slangc's reflection (`vk`: the
 // ai: name's binding, "push" for push constants), which slangMsl joins to Metal's
-function slangSpv(srcArgs, spv, name) {
+async function slangSpv(srcArgs, spv, name) {
   // ai: warning 41012 (the profile's capability atoms widened for what the module uses) is not an error: the SPIR-V's own
   // ai: capabilities are what a device is held to (NEEDS, stripCaps)
   const refl = `${spv}.refl.json`;
-  run(TOOLS.slangc, [...srcArgs, "-target", "spirv", "-profile", "spirv_1_3", "-entry", "main", "-stage", "compute", "-warnings-as-errors", "all", "-warnings-disable", "41012", ...SLANG_OPT, "-o", spv, "-reflection-json", refl]);
+  await slangc([...srcArgs, "-target", "spirv", "-profile", "spirv_1_3", "-entry", "main", "-stage", "compute", "-warnings-as-errors", "all", "-warnings-disable", "41012", ...SLANG_OPT, "-o", spv, "-reflection-json", refl]);
   const vk = {};
   let params = [];
   try {
@@ -262,12 +271,7 @@ async function slangMsl(srcArgs, name, vk, spvParams = []) {
   const [msl, refl] = [`${name}.metal`, `${name}.json`].map((f) => join(dir, f));
   try {
     const args = [...srcArgs, "-target", "metal", "-entry", "main", "-stage", "compute", "-warnings-as-errors", "all", "-warnings-disable", "41012,40100,56005", "-line-directive-mode", "none", ...SLANG_OPT, "-o", msl, "-reflection-json", refl];
-    await new Promise((ok, no) => execFile(TOOLS.slangc, args, { encoding: "utf8" }, (e, out, err) => {
-      if (!e) return ok();
-      const x = new Error(`slangc ${args.join(" ")}: ${(err || out || e.message).toString().trim().split("\n").slice(0, 12).join("\n")}`);
-      x.tool = true;
-      no(x);
-    }));
+    await slangc(args);
     const text = readFileSync(msl, "utf8"), r = JSON.parse(readFileSync(refl, "utf8"));
     const entry = /\[\[kernel\]\]\s+void\s+(\w+)\s*\(/.exec(text)?.[1];
     if (!entry) throw new Error(`${name}: no kernel in slangc's MSL`);
@@ -302,10 +306,10 @@ async function slangMsl(srcArgs, name, vk, spvParams = []) {
 // ai: core/wg/wg_webgpu.cpp, reads it by name; its bindings Vulkan's numbers in group 0, the decoder having no push
 // ai: constants). Not for a module that needs int16 (WGSL has no 16-bit integers; the host leaves those out wherever
 // ai: the device lacks the feature, core/dec/setup.cpp).
-function slangWgsl(srcArgs, name) {
+async function slangWgsl(srcArgs, name) {
   const dir = mkdtempSync(join(tmpdir(), "liz-wgsl-")), w = join(dir, `${name}.wgsl`);
   try {
-    run(TOOLS.slangc, [...srcArgs, "-target", "wgsl", "-entry", "main", "-stage", "compute", "-warnings-as-errors", "all", "-warnings-disable", "41012,56005", ...SLANG_OPT, "-o", w]);
+    await slangc([...srcArgs, "-target", "wgsl", "-entry", "main", "-stage", "compute", "-warnings-as-errors", "all", "-warnings-disable", "41012,56005", ...SLANG_OPT, "-o", w]);
     const text = readFileSync(w, "utf8");
     put(new URL(`wgsl/${name}.wgsl`, OUT), text);
     return { bytes: Buffer.byteLength(text) };
@@ -330,7 +334,8 @@ function tarOf(files) {
   parts.push(Buffer.alloc(1024));
   return Buffer.concat(parts);
 }
-// ai: the MSL and WGSL jobs, run together at the end (a slangc a core)
+// ai: slangc's jobs a core at a time: the SPIR-V (the recipes, the sender's, the web encoder's WGSL, the engine's), then
+// ai: the MSL and WGSL made from it
 async function pool(jobs, n = availableParallelism()) {
   const out = new Array(jobs.length);
   let next = 0;
@@ -363,7 +368,41 @@ async function main() {
   // ai: the recipes each variant's setup names, from the host's own code (LIZ_GEN_CAP=<n>: SELECT's cap, the lab's, for a
   // ai: tree written elsewhere)
   const listingText = run(GPU_TREE, ["recipes", fileURLToPath(LIB)]), listing = JSON.parse(listingText);
+  const sendText = run(GPU_TREE, ["send"]), send = JSON.parse(sendText);
+  const sendNative = send.modules.filter((m) => m.native), web = send.modules.filter((m) => m.web);
+  // ai: The engine's own shaders, Slang from their files to out/spv/<prefix><name>.spv: core/ingest/ (ingest_: the camera's
+  // ai: frame through the YCbCr sampler the host builds for its format, and the raw develop) and core/tx/ (send_: the
+  // ai: presenter's expand and Lanczos stretch into RGBA8 storage images, the stream files' packing). Native alone: no WGSL.
+  const engine = [["../core/ingest/", "ingest_"], ["../core/tx/", "send_"]].flatMap(([d, pre]) => {
+    const dir = new URL(d, HERE);
+    return readdirSync(dir).filter((f) => f.endsWith(".slang")).map((f) => ({ src: fileURLToPath(new URL(f, dir)), name: `${pre}${f.replace(/\.slang$/, "")}` }));
+  });
+  // ai: MSL_ONLY: an engine shader the Metal hosts alone run (the Metal presenter's bilinear stretch, which Vulkan's blit
+  // ai: makes): its SPIR-V made in a temporary folder for its bindings, and not kept
+  const MSL_ONLY = new Set(["send_scale_linear"]);
+  // ai: Every SPIR-V module and the web encoder's WGSL compiled side by side, a slangc a core (each output's name is its
+  // ai: recipe's and bytes', so the order they finish in changes nothing); their results then taken in the listings'
+  // ai: order, so the indexes, the logs and gen.json read as a serial run's. Each distinct recipe key compiled once.
+  const keys = [...new Map(Object.values(listing.variants).flatMap((L) => L.recipes.map((r) => [r.key, r]))).values()];
+  const engineSpv = async ({ src, name }) => {
+    // ai: compiled in a temporary folder, then put in out/spv (the MSL-only shader's not kept)
+    const tmp = mkdtempSync(join(tmpdir(), "liz-spv-")), at = join(tmp, `${name}.spv`);
+    try {
+      const c = await slangSpv([src], at, name);
+      if (!MSL_ONLY.has(name)) put(new URL(`spv/${name}.spv`, OUT), readFileSync(at));
+      return c;
+    } finally { rmSync(tmp, { recursive: true, force: true }); }
+  };
+  const first = await pool([
+    ...keys.map((r) => () => compileRecipe(r.key, { src: r.src, defs: r.defs })),
+    ...sendNative.map((m) => () => compileRecipe(m.name, { src: m.src, defs: m.defs }, m.name)),
+    ...web.map((m) => () => webWgsl(m.name, { code: { src: m.src, defs: m.defs }, stage: m.web })),
+    ...engine.map((e) => () => engineSpv(e)),
+  ]);
   const compiled = {}, decoder = new Set(), failed = [], byKey = new Map(), netBlobs = new Map(), summary = [];
+  let at = 0;
+  const take = (h) => { const r = first[at++]; if ("ok" in r) return r.ok; if (!r.e.tool) throw r.e; failed.push({ h: h(), message: r.e.message }); return null; };
+  for (const r of keys) byKey.set(r.key, take(() => `${r.src} ${r.key.split("\n").slice(1).join(" ").slice(0, 200)}`));
   const netHash = new Map();
   for (const [variant, L] of Object.entries(listing.variants)) {
     const nets = {};
@@ -377,9 +416,6 @@ async function main() {
     }
     const index = [];
     for (const r of L.recipes) {
-      if (!byKey.has(r.key)) {
-        try { byKey.set(r.key, compileRecipe(r.key, { src: r.src, defs: r.defs })); } catch (e) { if (!e.tool) throw e; failed.push({ h: `${r.src} ${r.key.split("\n").slice(1).join(" ").slice(0, 200)}`, message: e.message }); byKey.set(r.key, null); }
-      }
       const c = byKey.get(r.key);
       if (!c) continue;
       compiled[c.name] = c;
@@ -399,18 +435,12 @@ async function main() {
   // ai: The sender's GPU encoder (2026-10-02): its modules as the host lists them (lizard_gpu_tree send, core/tx/
   // ai: send_plan.h), each native one as out/spv/<name>.spv under its fixed name, their index setup/send.json (the
   // ai: tree's version, each module's recipe: core/tx/gpu_painter.cpp checkSendTree), the web's as WGSL.
-  const sendText = run(GPU_TREE, ["send"]), send = JSON.parse(sendText);
-  const sendNative = send.modules.filter((m) => m.native);
-  for (const m of sendNative) {
-    try { compiled[m.name] = compileRecipe(m.name, { src: m.src, defs: m.defs }, m.name); } catch (e) { if (!e.tool) throw e; failed.push({ h: m.name, message: e.message }); }
-  }
+  for (const m of sendNative) { const c = take(() => m.name); if (c) compiled[m.name] = c; }
   put(new URL("setup/send.json", OUT), JSON.stringify({ treeVersion: send.treeVersion, modules: sendNative.map(({ name, src, defs }) => ({ name, src, defs })) }));
   // ai: the web encoder's WGSL from the same recipes (webWgsl), into the tree beside the encoder, keyed by the name
   // ai: less send_ (gpu/encoder.mjs SEND_WGSL)
-  const web = send.modules.filter((m) => m.web), wgsl = {};
-  for (const m of web) {
-    try { wgsl[m.name.replace(/^send_/, "")] = webWgsl(m.name, { code: { src: m.src, defs: m.defs }, stage: m.web }); } catch (e) { if (!e.tool) throw e; failed.push({ h: `web ${m.name}`, message: e.message }); }
-  }
+  const wgsl = {};
+  for (const m of web) { const t = take(() => `web ${m.name}`); if (t !== null) wgsl[m.name.replace(/^send_/, "")] = t; }
   if (Object.keys(wgsl).length === web.length) {
     const text = `// The web encoder's WGSL (encoder.mjs): compiled by ../gen/gen.mjs from the sender's Slang (slang/src/send_*.slang,\n// slangc ${SLANG}). Generated: never edited by hand.\nexport const SEND_WGSL = ${JSON.stringify(wgsl, null, 1)};\n`;
     const at = new URL("../gpu/send_wgsl.mjs", HERE);
@@ -418,42 +448,27 @@ async function main() {
     console.log(`web: ${Object.keys(wgsl).length} WGSL modules, ${(Buffer.byteLength(text) / 1024).toFixed(0)} KB (gpu/send_wgsl.mjs)`);
   }
   console.log(`sender: ${sendNative.length} kernels`);
-  // ai: The engine's own shaders, Slang from their files to out/spv/<prefix><name>.spv: core/ingest/ (ingest_: the camera's
-  // ai: frame through the YCbCr sampler the host builds for its format, and the raw develop) and core/tx/ (send_: the
-  // ai: presenter's expand and Lanczos stretch into RGBA8 storage images, the stream files' packing). Native alone: no WGSL.
-  const engine = [["../core/ingest/", "ingest_"], ["../core/tx/", "send_"]].flatMap(([d, pre]) => {
-    const dir = new URL(d, HERE);
-    return readdirSync(dir).filter((f) => f.endsWith(".slang")).map((f) => ({ src: fileURLToPath(new URL(f, dir)), name: `${pre}${f.replace(/\.slang$/, "")}` }));
-  });
-  // ai: MSL_ONLY: an engine shader the Metal hosts alone run (the Metal presenter's bilinear stretch, which Vulkan's blit
-  // ai: makes): its SPIR-V made in a temporary folder for its bindings, and not kept
-  const MSL_ONLY = new Set(["send_scale_linear"]);
   const engineVk = {};
-  for (const { src, name } of engine) {
-    // ai: compiled in a temporary folder, then put in out/spv (the MSL-only shader's not kept)
-    const tmp = mkdtempSync(join(tmpdir(), "liz-spv-")), at = join(tmp, `${name}.spv`);
-    try {
-      const c = slangSpv([src], at, name);
-      if (!MSL_ONLY.has(name)) put(new URL(`spv/${name}.spv`, OUT), readFileSync(at));
-      engineVk[name] = c;
-      console.log(`engine ${name}: ${MSL_ONLY.has(name) ? "MSL alone" : `${c.bytes} B of SPIR-V`}`);
-    } catch (e) { if (!e.tool) throw e; failed.push({ h: name, message: e.message }); }
-    finally { rmSync(tmp, { recursive: true, force: true }); }
+  for (const { name } of engine) {
+    const c = take(() => name);
+    if (!c) continue;
+    engineVk[name] = c;
+    console.log(`engine ${name}: ${MSL_ONLY.has(name) ? "MSL alone" : `${c.bytes} B of SPIR-V`}`);
   }
   // ai: every module and engine shader that compiled to SPIR-V again as MSL (slangMsl), from the same Slang
   const mslJobs = [
     ...Object.entries(compiled).map(([h, c]) => ({ name: h, args: recipeArgs(c.recipe), vk: c.vk, params: c.params })),
     ...engine.filter(({ name }) => engineVk[name]).map(({ src, name }) => ({ name, args: [src], vk: engineVk[name].vk, params: engineVk[name].params })),
   ];
-  const mslDone = await pool(mslJobs.map((j) => () => slangMsl(j.args, j.name, j.vk, j.params)));
-  let mslBytes = 0;
-  mslDone.forEach((r, k) => { if (r.e) { if (!r.e.tool && !/^\w+: /.test(r.e.message)) throw r.e; failed.push({ h: `msl ${mslJobs[k].name}`, message: r.e.message }); } else mslBytes += r.ok.bytes; });
-  console.log(`MSL: ${mslDone.filter((r) => r.ok).length} of ${mslJobs.length} modules, ${(mslBytes / 1024).toFixed(0)} KB`);
   // ai: the decoder's modules as WGSL for the web (slangWgsl), every one but those needing int16
   // ai: and the decoder's develop (enqueueRaw), an engine shader the front half builds
   const wgslJobs = [...decoder].filter((h) => !slangFacts(h).needs?.includes("int16")).map((h) => ({ name: h, args: recipeArgs(compiled[h].recipe) }));
   for (const { src, name } of engine) if (name === "ingest_develop") wgslJobs.push({ name, args: [src] });
-  const wgslDone = await pool(wgslJobs.map((j) => () => slangWgsl(j.args, j.name)));
+  const second = await pool([...mslJobs.map((j) => () => slangMsl(j.args, j.name, j.vk, j.params)), ...wgslJobs.map((j) => () => slangWgsl(j.args, j.name))]);
+  const mslDone = second.slice(0, mslJobs.length), wgslDone = second.slice(mslJobs.length);
+  let mslBytes = 0;
+  mslDone.forEach((r, k) => { if (r.e) { if (!r.e.tool && !/^\w+: /.test(r.e.message)) throw r.e; failed.push({ h: `msl ${mslJobs[k].name}`, message: r.e.message }); } else mslBytes += r.ok.bytes; });
+  console.log(`MSL: ${mslDone.filter((r) => r.ok).length} of ${mslJobs.length} modules, ${(mslBytes / 1024).toFixed(0)} KB`);
   let wgslBytes = 0;
   wgslDone.forEach((r, k) => { if (r.e) { if (!r.e.tool) throw r.e; failed.push({ h: `wgsl ${wgslJobs[k].name}`, message: r.e.message }); } else wgslBytes += r.ok.bytes; });
   console.log(`WGSL: ${wgslDone.filter((r) => r.ok).length} of ${wgslJobs.length} modules, the decoder's and its develop (${decoder.size + 1 - wgslJobs.length} need int16), ${(wgslBytes / 1024).toFixed(0)} KB`);
