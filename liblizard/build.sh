@@ -25,7 +25,7 @@
 set -e
 cd "$(dirname "$0")"
 # CMake 3.22 or later for the module's builds (cmake.sh)
-if [ "$1" != app ] && [ "$1" != native ]; then . ./cmake.sh; fi
+if [ "$1" != app ] && [ "$1" != native ]; then LIZ_LIB=. . ./cmake.sh; fi
 if [ "$1" = app ]; then
   # The installed app (2026-10-01, a content-hashed PWA): the codec's module as the default build left it, so build that
   # first when the C or a shim changed. An optional second argument names another out dir (relative to liblizard/).
