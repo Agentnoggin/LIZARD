@@ -1654,7 +1654,7 @@ struct Rule {
               {"LDPC_NET_AT", defU(netAt[c])}, {"CRC64_CHUNKS", defU(plan::PAYLOAD / 4)}, {"PACK_WORDS", js(packWords(sh.n))}, {"ROWV", js(sh.rowv)},
               {"PAIRV", js(sh.pairv)}, {"PW_VECS", js(plan::PW_WORDS / 4)}, {"SLOT_COUNT", defU(LIZARD_NPICTURES)}};
     tabDefs(d);
-    return {"tldpc.slang", d};
+    return {"tldpc.slang", d, sh.narrow ? std::vector<std::string>{"int16"} : std::vector<std::string>{}};
   }
 };
 

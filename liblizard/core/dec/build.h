@@ -28,6 +28,9 @@ using json = nlohmann::json;
 struct Recipe {
   std::string src;
   std::vector<std::pair<std::string, std::string>> defs;
+  // ai: the device features its module needs beyond its variant's ("int16": shaderInt16, the LDPC's i16 form), which
+  // ai: gen writes into the index for setup.cpp to leave a pipeline out by; no part of its key
+  std::vector<std::string> needs = {};
 };
 
 // ai: a double as JavaScript's Number toString writes it (the shortest that reads back, ECMAScript's exponent rules), so
@@ -60,8 +63,8 @@ Stop readStop(const std::vector<uint8_t>& bytes, const std::string& path);
 std::string recipeKey(const Recipe& r);
 
 // ai: A variant's modules as gen compiled them (its index, setup/<variant>.json modules): each recipe to its module's
-// ai: name, and a pipeline's facts from its SPIR-V (its workgroup's lanes; its needs, "int16" where it declares Int16:
-// ai: gen.mjs slangFacts). Or, made by recording(), no index: every recipe asked for is kept (in the order first
+// ai: name, and a pipeline's facts (its workgroup's lanes, from slangc's reflection; its needs, the recipe's own, which
+// ai: gen holds to the SPIR-V's capabilities). Or, made by recording(), no index: every recipe asked for is kept (in the order first
 // ai: asked) under a name of its key, lanes 0 and no needs; what gen compiles (recipes below).
 class Modules {
  public:

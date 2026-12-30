@@ -79,6 +79,7 @@ int main(int argc, char** argv) {
           json defs = json::object();
           for (const auto& [n, x] : r.defs) defs[n] = x;
           rs.push_back({{"src", r.src}, {"defs", defs}, {"key", lizard::build::recipeKey(r)}});
+          if (!r.needs.empty()) rs.back()["needs"] = r.needs;
         }
         out["variants"][v] = {{"recipes", rs}, {"nets", L.nets}, {"nets_used", L.tree.tree.value("nets", json())}, {"pipelines", L.tree.pipelines.size()},
                               {"buffers", L.tree.buffers.size()}};

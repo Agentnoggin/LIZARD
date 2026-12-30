@@ -99,7 +99,7 @@ void Setup::make(const std::vector<std::string>& ids) {
       const std::string g = o["groups"][0];
       make({g});
       const std::string label = o.value("label", json()).is_string() ? o["label"].get<std::string>() : "";
-      // ai: a pipeline whose workgroup passes the device's invocations (its lanes, gen/gen.mjs slangFacts) is left out: only a form
+      // ai: a pipeline whose workgroup passes the device's invocations (its lanes, slangc's reflection through gen/gen.mjs lanesOf) is left out: only a form
       // ai: the host may do without names one (the LDPC's, front.cpp ldpcBuilt)
       const uint32_t lanes = o.value("lanes", 0u);
       if (lanes > dev->limits.maxComputeWorkGroupInvocations) {
@@ -107,7 +107,7 @@ void Setup::make(const std::vector<std::string>& ids) {
         unbuilt.insert(id);
         continue;
       }
-      // ai: so is one whose module needs a device feature the device lacks (its needs, gen/gen.mjs slangFacts: "int16", shaderInt16)
+      // ai: so is one whose module needs a device feature the device lacks (its needs, its recipe's, build.h Recipe: "int16", shaderInt16)
       std::string lacks;
       for (const auto& n : o.value("needs", json::array())) {
         const std::string k = n.get<std::string>();

@@ -21,8 +21,8 @@
 // ai: recipe, name, lanes and needs, and the nets' files it reads (the classifier, the proposer, the LDPC's stops) as
 // ai: out/blobs/<hash>.bin; out/setup/send.json, the sender's (the tree's version and each module's recipe, which the
 // ai: painter holds to its own: core/tx/gpu_painter.cpp checkSendTree); out/slang/<name>.json (a module's recipe: its kernel's file under gpu/slang/src and its
-// ai: constants), out/spv/<name>.spv (a decoder module's <name> 16 hex of its recipe's key and its SPIR-V, so a module
-// ai: keeps its name while its SPIR-V does; a sender's send_<k>), ingest_<name>.spv and send_<name>.spv (the engine's);
+// ai: constants), out/spv/<name>.spv (a decoder module's <name> 16 hex of its recipe's key, slangc's version and options
+// ai: and the Slang sources, moduleName, every target's alike; a sender's send_<k>), ingest_<name>.spv and send_<name>.spv (the engine's);
 // ai: the same modules as Metal Shading Language for the Apple hosts, out/msl/<name>.metal with its binding map
 // ai: out/msl/<name>.json (`slangMsl`); the decoder's modules as WGSL for the web's WebGPU backend, out/wgsl/<name>.wgsl
 // ai: (`slangWgsl`; not the int16 forms); out/gen.json (the variants, the modules, the gpu sources' hash that made them).
@@ -76,9 +76,9 @@ export const TOOLS = { slangc: slangTool() };
 
 // ai: What a run needs: every one missing, each with where it comes from.
 // ai: LIZ_GEN=web: the web's tree alone (out/web/tree.tar and what it holds: the variants' indexes, the nets' blobs, the
-// ai: decoder's WGSL and the develop's), the site's build: the decoder's SPIR-V still made (a module's name is its recipe's
-// ai: and SPIR-V's hash, its lanes and needs read from it), no MSL, no sender or engine SPIR-V, no web encoder's WGSL
-// ai: (gpu/send_wgsl.mjs is tracked), no setup/send.json or gen.json, and no earlier run's files let go
+// ai: decoder's WGSL and the develop's), the site's build: no SPIR-V (a module's name is its recipe's, moduleName; its
+// ai: lanes slangc's reflection; its needs the host's listing), no MSL, no web encoder's WGSL (gpu/send_wgsl.mjs is
+// ai: tracked), no setup/send.json or gen.json, and no earlier run's files let go
 const WEB_ONLY = process.env.LIZ_GEN === "web";
 const GPU_TREE = process.env.LIZ_GPU_TREE ?? fileURLToPath(new URL(`../../lizard-android/build/linux/lizard_gpu_tree${EXE}`, HERE));
 if (MAIN) {
@@ -114,21 +114,32 @@ async function webWgsl(name, { code, stage }) {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
-// ai: The device features a module needs beyond its variant's, by the capability its SPIR-V declares for each: "int16"
-// ai: (Int16: shaderInt16; tldpc's i16 form alone). The host leaves out a pipeline whose device lacks one
-// ai: (core/dec/setup.cpp).
-const NEEDS = [["int16", 22]];   // ai: the capability's number, Int16
-// ai: A module's lanes and needs from its SPIR-V: its entry's LocalSize (OpExecutionMode, opcode 16, mode 17), the
-// ai: workgroup's invocations, which the host holds to its device's maxComputeWorkGroupInvocations (core/dec/setup.cpp),
-// ai: and the capabilities NEEDS names.
-function slangFacts(name) {
-  const path = fileURLToPath(new URL(`spv/${name}.spv`, OUT)), b = readFileSync(path), w = new Uint32Array(b.buffer, b.byteOffset, b.byteLength / 4);
-  let lanes = null;
-  for (let i = 5; i < w.length; i += w[i] >>> 16 || 1) if ((w[i] & 0xffff) === 16 && w[i + 2] === 17) lanes = w[i + 3] * w[i + 4] * w[i + 5];
-  if (!lanes) throw new Error(`${name}: no LocalSize in its SPIR-V`);
-  const caps = capsOf(path), needs = NEEDS.filter(([, cap]) => caps.has(cap)).map(([k]) => k);
-  return { lanes, ...(needs.length ? { needs } : {}) };
+// ai: A module's name: 16 hex of its recipe's key, the compiler and its options, and every Slang source a recipe can
+// ai: include (gpu/slang/src, read once), so any change to what its code is made from names it anew; no target's
+// ai: output in it, so every target's run names a recipe alike (the web's alone, LIZ_GEN=web, makes no SPIR-V).
+let slangDigest = null;
+function moduleName(key) {
+  if (!slangDigest) {
+    const h = createHash("sha256"), root = fileURLToPath(SLANG_SRC);
+    const walk = (d) => readdirSync(d, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1)).forEach((e) => {
+      const f = join(d, e.name);
+      if (e.isDirectory()) walk(f); else if (e.name.endsWith(".slang")) h.update(f.slice(root.length)).update("\0").update(readFileSync(f)).update("\0");
+    });
+    walk(root);
+    slangDigest = h.digest("hex");
+  }
+  return createHash("sha256").update(key).update("\0").update(SLANG).update("\0").update(SLANG_OPT.join(" ")).update("\0").update(slangDigest).digest("hex").slice(0, 16);
 }
+// ai: A module's workgroup invocations from slangc's reflection (its entry's threadGroupSize): the lanes the host holds
+// ai: to its device's maxComputeWorkGroupInvocations (core/dec/setup.cpp)
+function lanesOf(refl, name) {
+  const t = JSON.parse(readFileSync(refl, "utf8")).entryPoints?.[0]?.threadGroupSize;
+  if (!t || t.length !== 3) throw new Error(`${name}: no workgroup size in slangc's reflection`);
+  return t[0] * t[1] * t[2];
+}
+// ai: Int16 (capability 22): the SPIR-V of a recipe that needs "int16" declares it and no other's does, so the host's
+// ai: needs (its listing, core/dec/build.h Recipe) are the code's
+const INT16 = 22;
 
 // ai: SPIR-V without the capabilities a compute module declares and never uses (naga's, then slangc's):
 // ai: StorageInputOutput16 (4436) asks the device for 16-bit shader inputs and outputs, which a compute shader has none
@@ -189,34 +200,46 @@ function slangc(args) {
 }
 
 // ai: A module's recipe (the host's: { src, defs }) to SPIR-V 1.3 (the host's Vulkan 1.1 floor), a compute entry `main`, every
-// ai: warning an error: compiled, then named (fixed: the sender's send_<k>; else 16 hex of its recipe's key and its
-// ai: SPIR-V) and placed: out/spv/<name>.spv and out/slang/<name>.json (the recipe, which the MSL's compile and anyone
+// ai: warning an error: compiled, then named (fixed: the sender's send_<k>; else moduleName) and placed: out/spv/<name>.spv and out/slang/<name>.json (the recipe, which the MSL's compile and anyone
 // ai: compiling it again read).
 // ai: slangc validates its SPIR-V with its own SPIRV-Tools (the NDK's spirv-val predates Slang's source-language
 // ai: operand); a workgroup variable has no initializer (Slang zeroes none).
-async function compileRecipe(key, recipe, fixed = null) {
+async function compileRecipe(key, recipe, fixed = null, needs = []) {
   const tmp = mkdtempSync(join(tmpdir(), "liz-mod-"));
   try {
     const spvTmp = join(tmp, "m.spv");
-    const c = await slangSpv(recipeArgs(recipe), spvTmp, fixed ?? recipe.src);
-    const bytes = readFileSync(spvTmp);
-    const name = fixed ?? createHash("sha256").update(key).update(bytes).digest("hex").slice(0, 16);
-    put(new URL(`spv/${name}.spv`, OUT), bytes);
+    const c = await slangSpv(recipeArgs(recipe), spvTmp, fixed ?? recipe.src, needs);
+    const name = fixed ?? moduleName(key);
+    put(new URL(`spv/${name}.spv`, OUT), readFileSync(spvTmp));
     put(fileURLToPath(new URL(`slang/${name}.json`, OUT)), JSON.stringify({ src: recipe.src, defs: recipe.defs }));
-    return { ...c, name, recipe };
+    return { ...c, name, recipe, needs };
   } finally { rmSync(tmp, { recursive: true, force: true }); }
+}
+// ai: The web's alone (LIZ_GEN=web): a decoder recipe straight to WGSL (slangWgsl), its lanes from that compile's
+// ai: reflection; one that needs int16, which WGSL has not (slangc refuses it), only reflected (-skip-codegen) for its
+// ai: lanes, the index naming every module as the full run's does
+async function webRecipe(key, recipe, needs) {
+  const name = moduleName(key);
+  put(fileURLToPath(new URL(`slang/${name}.json`, OUT)), JSON.stringify({ src: recipe.src, defs: recipe.defs }));
+  if (!needs.includes("int16")) return { ...(await slangWgsl(recipeArgs(recipe), name)), name, recipe, needs, wgsl: true };
+  const dir = mkdtempSync(join(tmpdir(), "liz-refl-")), refl = join(dir, "r.json");
+  try {
+    await slangc([...recipeArgs(recipe), "-target", "wgsl", "-entry", "main", "-stage", "compute", "-skip-codegen", "-reflection-json", refl]);
+    return { bytes: 0, lanes: lanesOf(refl, name), name, recipe, needs, wgsl: false };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 // ai: a Slang source (slangc's arguments up to the target: a recipe's, or an engine shader's file) to SPIR-V at spv, its
 // ai: capabilities held to the Adreno's (stripCaps); its parameters' Vulkan bindings from slangc's reflection (`vk`: the
 // ai: name's binding, "push" for push constants), which slangMsl joins to Metal's
-async function slangSpv(srcArgs, spv, name) {
+async function slangSpv(srcArgs, spv, name, needs = []) {
   // ai: warning 41012 (the profile's capability atoms widened for what the module uses) is not an error: the SPIR-V's own
-  // ai: capabilities are what a device is held to (NEEDS, stripCaps)
+  // ai: capabilities are what a device is held to (needs, stripCaps)
   const refl = `${spv}.refl.json`;
   await slangc([...srcArgs, "-target", "spirv", "-profile", "spirv_1_3", "-entry", "main", "-stage", "compute", "-warnings-as-errors", "all", "-warnings-disable", "41012", ...SLANG_OPT, "-o", spv, "-reflection-json", refl]);
   const vk = {};
-  let params = [];
+  let params = [], lanes;
   try {
+    lanes = lanesOf(refl, name);
     params = JSON.parse(readFileSync(refl, "utf8")).parameters ?? [];
     for (const p of params) {
       const b = p.binding;
@@ -226,13 +249,14 @@ async function slangSpv(srcArgs, spv, name) {
     }
   } finally { rmSync(refl, { force: true }); }
   stripCaps(spv);
+  if (capsOf(spv).has(INT16) !== needs.includes("int16")) throw new Error(`${name}: its SPIR-V ${capsOf(spv).has(INT16) ? "declares" : "does not declare"} Int16, its recipe ${needs.includes("int16") ? "needs" : "does not need"} int16 (core/dec/build.cpp)`);
   const b = readFileSync(spv), version = b.readUInt32LE(4);
   if (version !== 0x10300) throw new Error(`${name}: slangc wrote SPIR-V ${version >> 16}.${(version >> 8) & 255}, not 1.3`);
   // ai: a Workgroup variable (OpVariable, opcode 59, storage class 4) with an initializer would need the device's
   // ai: shaderZeroInitializeWorkgroupMemory, which the host does not ask for (core/dec/setup.cpp variantsFor)
   const w = new Uint32Array(b.buffer, b.byteOffset, b.byteLength / 4);
   for (let i = 5; i < w.length; i += w[i] >>> 16) if ((w[i] & 0xffff) === 59 && w[i + 3] === 4 && w[i] >>> 16 > 4) throw new Error(`${name}: a workgroup variable with an initializer (zero it in the kernel, then a barrier)`);
-  return { bytes: b.byteLength, vk, params };
+  return { bytes: b.byteLength, vk, params, lanes };
 }
 
 // ai: A reflected type's memory layout as the host writes it: every field's offset and size by its path, each array's
@@ -312,12 +336,12 @@ async function slangMsl(srcArgs, name, vk, spvParams = []) {
 // ai: constants). Not for a module that needs int16 (WGSL has no 16-bit integers; the host leaves those out wherever
 // ai: the device lacks the feature, core/dec/setup.cpp).
 async function slangWgsl(srcArgs, name) {
-  const dir = mkdtempSync(join(tmpdir(), "liz-wgsl-")), w = join(dir, `${name}.wgsl`);
+  const dir = mkdtempSync(join(tmpdir(), "liz-wgsl-")), w = join(dir, `${name}.wgsl`), refl = join(dir, "r.json");
   try {
-    await slangc([...srcArgs, "-target", "wgsl", "-entry", "main", "-stage", "compute", "-warnings-as-errors", "all", "-warnings-disable", "41012,56005", ...SLANG_OPT, "-o", w]);
+    await slangc([...srcArgs, "-target", "wgsl", "-entry", "main", "-stage", "compute", "-warnings-as-errors", "all", "-warnings-disable", "41012,56005", ...SLANG_OPT, "-o", w, "-reflection-json", refl]);
     const text = readFileSync(w, "utf8");
     put(new URL(`wgsl/${name}.wgsl`, OUT), text);
-    return { bytes: Buffer.byteLength(text) };
+    return { bytes: Buffer.byteLength(text), lanes: lanesOf(refl, name) };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 // ai: A ustar archive of [path, bytes] pairs (paths under 100 bytes, plain files, mode 0644, time 0: the same tree
@@ -390,7 +414,7 @@ async function main() {
   // ai: Every SPIR-V module and the web encoder's WGSL compiled side by side, a slangc a core (each output's name is its
   // ai: recipe's and bytes', so the order they finish in changes nothing); their results then taken in the listings'
   // ai: order, so the indexes, the logs and gen.json read as a serial run's. Each distinct recipe key compiled once.
-  const keys = [...new Map(Object.values(listing.variants).flatMap((L) => L.recipes.map((r) => [r.key, r]))).values()];
+  const keys = [...new Map(Object.values(listing.variants).flatMap((L) => L.recipes.map((r) => [r.key, { ...r, needs: r.needs ?? [] }]))).values()];
   const engineSpv = async ({ src, name }) => {
     // ai: compiled in a temporary folder, then put in out/spv (the MSL-only shader's not kept)
     const tmp = mkdtempSync(join(tmpdir(), "liz-spv-")), at = join(tmp, `${name}.spv`);
@@ -401,7 +425,7 @@ async function main() {
     } finally { rmSync(tmp, { recursive: true, force: true }); }
   };
   const first = await pool([
-    ...keys.map((r) => () => compileRecipe(r.key, { src: r.src, defs: r.defs })),
+    ...keys.map((r) => () => (WEB_ONLY ? webRecipe(r.key, { src: r.src, defs: r.defs }, r.needs) : compileRecipe(r.key, { src: r.src, defs: r.defs }, null, r.needs))),
     ...sendNative.map((m) => () => compileRecipe(m.name, { src: m.src, defs: m.defs }, m.name)),
     ...web.map((m) => () => webWgsl(m.name, { code: { src: m.src, defs: m.defs }, stage: m.web })),
     ...engineSpvs.map((e) => () => engineSpv(e)),
@@ -427,7 +451,7 @@ async function main() {
       if (!c) continue;
       compiled[c.name] = c;
       decoder.add(c.name);
-      index.push({ src: r.src, defs: r.defs, name: c.name, ...slangFacts(c.name) });
+      index.push({ src: r.src, defs: r.defs, name: c.name, lanes: c.lanes, ...(c.needs.length ? { needs: c.needs } : {}) });
     }
     index.sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
     put(new URL(`setup/${variant}.json`, OUT), JSON.stringify({ treeVersion: listing.treeVersion, variant, modules: index, nets }));
@@ -469,23 +493,26 @@ async function main() {
   ];
   // ai: the decoder's modules as WGSL for the web (slangWgsl), every one but those needing int16
   // ai: and the decoder's develop (enqueueRaw), an engine shader the front half builds
-  const wgslJobs = [...decoder].filter((h) => !slangFacts(h).needs?.includes("int16")).map((h) => ({ name: h, args: recipeArgs(compiled[h].recipe) }));
+  // ai: (the web's alone made them with their recipes, webRecipe)
+  const wgslJobs = WEB_ONLY ? [] : [...decoder].filter((h) => !compiled[h].needs.includes("int16")).map((h) => ({ name: h, args: recipeArgs(compiled[h].recipe) }));
   for (const { src, name } of engine) if (name === "ingest_develop") wgslJobs.push({ name, args: [src] });
   const second = await pool([...mslJobs.map((j) => () => slangMsl(j.args, j.name, j.vk, j.params)), ...wgslJobs.map((j) => () => slangWgsl(j.args, j.name))]);
   const mslDone = second.slice(0, mslJobs.length), wgslDone = second.slice(mslJobs.length);
   let mslBytes = 0;
   mslDone.forEach((r, k) => { if (r.e) { if (!r.e.tool && !/^\w+: /.test(r.e.message)) throw r.e; failed.push({ h: `msl ${mslJobs[k].name}`, message: r.e.message }); } else mslBytes += r.ok.bytes; });
   console.log(`MSL: ${mslDone.filter((r) => r.ok).length} of ${mslJobs.length} modules, ${(mslBytes / 1024).toFixed(0)} KB`);
-  let wgslBytes = 0;
+  const webMade = WEB_ONLY ? [...decoder].filter((h) => compiled[h].wgsl) : [];
+  let wgslBytes = webMade.reduce((a, h) => a + compiled[h].bytes, 0);
   wgslDone.forEach((r, k) => { if (r.e) { if (!r.e.tool) throw r.e; failed.push({ h: `wgsl ${wgslJobs[k].name}`, message: r.e.message }); } else wgslBytes += r.ok.bytes; });
-  console.log(`WGSL: ${wgslDone.filter((r) => r.ok).length} of ${wgslJobs.length} modules, the decoder's and its develop (${decoder.size + 1 - wgslJobs.length} need int16), ${(wgslBytes / 1024).toFixed(0)} KB`);
+  const int16 = [...decoder].filter((h) => compiled[h].needs.includes("int16")).length;
+  console.log(`WGSL: ${webMade.length + wgslDone.filter((r) => r.ok).length} of ${decoder.size + 1 - int16} modules, the decoder's and its develop (${int16} need int16), ${(wgslBytes / 1024).toFixed(0)} KB`);
   // ai: The web's tree (out/web/tree.tar): every variant whose every module has its WGSL (but the int16 forms, which
   // ai: the host leaves out on a device without int16, as WebGPU is), as one tar of what their setups read there
   // ai: (setup/<variant>.json, their nets' blobs, their modules' WGSL and the develop's), each file once: the variants
   // ai: share most modules (the six 9.9 MB together, 1.6 MB gzipped, against 5.4 MB, 0.9 MB, for f32 alone), and the
   // ai: host picks among them on the device as natively (receiver.cpp: variantsFor, variantsIn, the trial); the page's
   // ai: one fetch (bindings/wasm/engine.cpp reads it in memory)
-  const wgslOk = new Set(wgslJobs.filter((j, k) => wgslDone[k].ok).map((j) => j.name));
+  const wgslOk = new Set([...webMade, ...wgslJobs.filter((j, k) => wgslDone[k].ok).map((j) => j.name)]);
   const webVariants = [], webFiles = new Set();
   for (const variant of Object.keys(listing.variants)) {
     const index = JSON.parse(readFileSync(new URL(`setup/${variant}.json`, OUT), "utf8"));
@@ -503,8 +530,8 @@ async function main() {
   console.log(`the web's tree: ${webTrees.join(", ") || "none"}`);
   for (const f of failed) console.log(`FAIL ${f.h}\n${f.message}\n`);
   const spvBytes = Object.values(compiled).reduce((a, c) => a + c.bytes, 0);
-  console.log(`${modules.size} modules: ${Object.keys(compiled).length} compiled (${(spvBytes / 1024).toFixed(0)} KB of SPIR-V), ${failed.length} failed`);
-  if (WEB_ONLY) { console.log("the web's tree alone (LIZ_GEN=web): no MSL, sender or engine SPIR-V, send.json or gen.json"); if (failed.length) process.exit(1); return; }
+  console.log(`${modules.size} modules: ${Object.keys(compiled).length} compiled (${(spvBytes / 1024).toFixed(0)} KB of ${WEB_ONLY ? "WGSL" : "SPIR-V"}), ${failed.length} failed`);
+  if (WEB_ONLY) { console.log("the web's tree alone (LIZ_GEN=web): no SPIR-V, MSL, send.json or gen.json"); if (failed.length) process.exit(1); return; }
   // ai: What an earlier run wrote and this one did not (a module or a blob no setup names now) let go, so a tree
   // ai: copied whole (the desktop's bundle, an install) carries no stale file. Only gen's own names: a file put in
   // ai: spv/ by hand (bench_dot.spv) stays.
