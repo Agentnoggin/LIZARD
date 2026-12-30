@@ -1283,7 +1283,7 @@ bool Sender::seed(uint32_t seed) {
 }
 
 // ai: The stats a second (the app asks): label, n, subch, fps (asked), shownFps (frames on the screen a second over the
-// ai: window), offeredKBs (data blocks shown a second x 460 B, 1000 B a KB, as the page's), paintMs (a frame's encode
+// ai: window), offeredKBs (data blocks shown a second x 364 B, 1000 B a KB, as the page's), paintMs (a frame's encode
 // ai: and paint on one painter; on the GPU its ms a frame, an encode's timestamps over its frames), paintBatch (the GPU's
 // ai: frames an encode over the window, 0 none), painters (the
 // ai: GPU's: frames an encode), painter ("gpu" or "cpu"), device (the GPU's), gpuWhy (why not the GPU where it was

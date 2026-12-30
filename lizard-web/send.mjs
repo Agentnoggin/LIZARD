@@ -418,7 +418,7 @@ function hold(p) {
   showDetails();
 }
 // ai: The collapsed rail (send.html #rail): Stop while sending, Start otherwise, and the code's capacity,
-// ai: what it offers at most (codes x new blocks a frame (freshBlocks) x 460 B x pictures a second), while a run is configured. Written
+// ai: what it offers at most (codes x new blocks a frame (freshBlocks) x 364 B x pictures a second), while a run is configured. Written
 // ai: only when it changes (tick calls it every frame). The pictures a second are the asked rate, or the browser's own
 // ai: animation frames where fewer (drawFps, measured each second while sending; since 2026-10-04, so an external
 // ai: limiter shows in the MB/s: Edge's efficiency mode drew 30 of 60 while the rail offered 60's capacity).

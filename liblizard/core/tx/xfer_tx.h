@@ -103,7 +103,7 @@ class XferTx {
   // ai: The bare ids of the next frame of n blocks, each under toiFor's TOI (advances the carousel: a frame asked for
   // ai: twice is two frames).
   void frameIds(xfer_id_t* out, int n);
-  // ai: What the block of bare id `id` carries (under toiFor's TOI): 460 bytes into out.
+  // ai: What the block of bare id `id` carries (under toiFor's TOI): 364 bytes into out.
   void block(xfer_id_t id, uint8_t* out) const;
 
   uint32_t sourceBlocks() const { return sourceBlocks_; }
@@ -135,7 +135,7 @@ class XferTx {
   uint64_t length() const { return length_; }        // ai: the file's bytes
   size_t sbBytes(uint32_t c) const { return len_[c]; }
   uint32_t controls() const { return 1; }   // ai: the header, the one control block
-  // ai: the header's 460 bytes; the source symbols over every source block (sum of K)
+  // ai: the header's 364 bytes; the source symbols over every source block (sum of K)
   const uint8_t* header() const { return header_; }
   uint32_t sourceSymbols() const;
   // ai: the TOI its session headers go under: the session's (its description's)

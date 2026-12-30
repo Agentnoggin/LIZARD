@@ -653,7 +653,7 @@ class ReceiveState(private val a: MainActivity) {
     // ai: read, and what it could have read at this format. With the phase held every capture is a clean one, so the
     // ai: ceiling is a clean capture's blocks at the rate new pictures reach the camera, read off the captures since the
     // ai: last line, whatever share of them the phase let through: clean are those with at least half the blocks of the
-    // ai: third best of them (and an eighth of the word's blocks a symbol), the ceiling their mean, 460 B a block, times
+    // ai: third best of them (and an eighth of the word's blocks a symbol), the ceiling their mean, 364 B a block, times
     // ai: the symbols a capture (2 at 2:1, a row a half) and the smaller of the camera's captures a second and the
     // ai: word's fps (a sender at 30 seen at 60 shows each picture twice, and the second reads no new block; fps 0, a
     // ai: still, none), with every place fresh each picture (the word states only the largest Refresh delay, so past 1

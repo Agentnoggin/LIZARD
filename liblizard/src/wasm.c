@@ -301,7 +301,7 @@ static int desc_of(xfer_header_t *h, double length, int sb_log2, const uint8_t *
   memcpy(h->root, root, XFER_CV);
   return 0;
 }
-// The session header's 460 bytes: its description (desc, len bytes), xfer_session_write.
+// The session header's 364 bytes: its description (desc, len bytes), xfer_session_write.
 int xfer_session_write_of(uint8_t *payload, const uint8_t *desc, uint32_t len) {
   return xfer_session_write(payload, desc, len);
 }

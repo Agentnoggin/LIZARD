@@ -325,7 +325,7 @@ class SendState(val full: FullScreen) {
     private val edge get() = edgeShare
     // ai: the light the presenter keeps past the frame at each edge, a share of its height (presenter.h PresentOptions::edge)
     val edgeShare get() = Room.edgeShare(fmt?.span ?: Ladder.span(ringIndex), margin).toFloat()
-    // ai: what the code offers at most, KB/s: codes x blocks a frame x 460 B x the pictures a second it can show, the
+    // ai: what the code offers at most, KB/s: codes x blocks a frame x 364 B x the pictures a second it can show, the
     // ai: asked rate or the measured refresh where lower, so a limit outside the sender shows in the figure
     // ai: (2026-10-04), x the share of blocks new in a frame (freshShare); null before a configure
     val capacityKBs: Double? get() {
@@ -851,7 +851,7 @@ class SendState(val full: FullScreen) {
             choice?.takeIf { it.single == null }?.files ?: 1, speedKBs, sd?.num("pass") ?: 0.0, sd?.num("cycle") ?: 0.0, stats)
     }
     // ai: the rate the pictures actually presented carry (the presenter's fresh pictures a second x codes x blocks a frame
-    // ai: x 460 B, so a limit outside the sender shows in it; 2026-10-04; x the share of blocks new in a frame, Rate
+    // ai: x 364 B, so a limit outside the sender shows in it; 2026-10-04; x the share of blocks new in a frame, Rate
     // ai: refresh's repeats none, 2026-11-12), 0 during a resize's still or before the first present
     private val speedKBs: Double get() {
         if (phase != Phase.On || still) return 0.0

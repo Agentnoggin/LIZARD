@@ -34,7 +34,7 @@ import { fileURLToPath } from "node:url";
 import { tabs, open, evaluate, navigate, screenshot } from "./phone.mjs";
 import { init as initOb, Sender, LOG2_DEFAULT, PAYLOAD, Lizard, frameBlocks, BLOCK } from "../liblizard/sim/ob.mjs";
 import { N_FOR, blocksFor, VERSIONS, STEP } from "../liblizard/sim/ob.mjs";
-// ai: The size label at 480 sub-channels as the C counts its blocks (57 under the default senders' layout since 2026-11-23), 460 B each
+// ai: The size label at 480 sub-channels as the C counts its blocks (73 under the default senders' layout), 364 B each
 const B480 = blocksFor(480), KB480 = `${((B480 * PAYLOAD) / 1000).toFixed(1)} KB`;   // ai: the C's payload (364 B since the 24-column block)
 
 const at = (p) => fileURLToPath(new URL(p, import.meta.url));

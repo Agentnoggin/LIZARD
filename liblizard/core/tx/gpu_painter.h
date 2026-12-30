@@ -77,7 +77,7 @@ class GpuPainter {
   // ai: the encode's own pass before PAINT, in place of the host's blocks (blocks then unread, may be null).
   double encode(const uint8_t* blocks, int count, int parity, std::vector<uint8_t>* out, uint64_t seq = 0, bool test = false,
                 const std::function<void(wg::Encoder&)>& fill = {});
-  // ai: the encode's blocks on the device (480 B a block: its id's twelve bytes, its 460-byte payload), remade at each
+  // ai: the encode's blocks on the device (384 B a block: its id's twelve bytes, its 364-byte payload, eight for its CRC-64), remade at each
   // ai: configure
   std::shared_ptr<wg::Buffer> blocksBuffer() const { return BLOCKS_; }
 

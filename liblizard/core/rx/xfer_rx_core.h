@@ -156,7 +156,7 @@ class XferRxCore {
 class XferJudge {
  public:
   using Pass = std::function<void(const uint8_t*)>;
-  // ai: A frame's verified blocks, packed (472 B each): judged, deduplicated, and each one the transfer should take
+  // ai: A frame's verified blocks, packed (XFER_BLOCK = 376 B each): judged, deduplicated, and each one the transfer should take
   // ai: handed to pass, control blocks first.
   FrameVerdict frame(const uint8_t* blocks, size_t count, const Pass& pass);
   // ai: One block past the judge: true when its id is new data. A control block is always passed on (its id is every

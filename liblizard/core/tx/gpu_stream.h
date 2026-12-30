@@ -1,7 +1,7 @@
 // ai: The sender's blocks made on the GPU (2026-11-16): the CPU prepares, the GPU streams. The transfer's workers solve
 // ai: a file's source blocks on the CPU's cores as ever (xfer_tx.h makeOnCpu, a source block a core) and hand each source block's L
 // ai: intermediate symbols here (put), its encoder let go after, so nothing is held twice; the worker writes them into
-// ai: SYM itself (a source block's symbols 480 B apart, about 1.03 times the file): in place where the device shares the system's
+// ai: SYM itself (a source block's symbols 384 B apart, the 364 zero padded: a little over 1.05 times the file): in place where the device shares the system's
 // ai: memory, else through a slot and a copy on the device's second queue, beside the painting;
 // ai: each frame's blocks are
 // ai: then made on the device from their ids alone (blocks: gpu/slang/src/send_rq_blocks.slang, the tuple of RFC 6330 5.3.5.4
@@ -57,10 +57,10 @@ class GpuStream {
   void stop();    // ai: a put waiting for a slot returns false, and every put after (the sender's teardown)
   bool done();    // ai: every source block's symbols on the device
   // ai: The recording thread's, once done(): an encode's blocks (n, `stride` bytes apart, each its id's five bytes, a
-  // ai: control block's payload after it) recorded into enc, written into out (the painter's BLOCKS, 480 B a block);
+  // ai: control block's payload after it) recorded into enc, written into out (the painter's BLOCKS, 384 B a block);
   // ai: room: the most blocks an encode of this configuration names (encodes in flight: ids()).
   void blocks(wg::Encoder& enc, const std::shared_ptr<wg::Buffer>& out, const uint8_t* blocks, uint32_t n, size_t stride, uint32_t room);
-  // ai: The recording thread's, once done(): data ids' payloads (460 B each) into out, a submission of its own.
+  // ai: The recording thread's, once done(): data ids' payloads (364 B each) into out, a submission of its own.
   void host(const xfer_id_t* ids, uint32_t n, uint8_t* out);
   uint64_t symbolBytes() const { return symBytes_; }
 
@@ -85,7 +85,7 @@ class GpuStream {
   std::shared_ptr<wg::Buffer> sym_, tab_, sourceBlocks_, ids_, par_, out_, outRd_, lastSym_, lastOut_;
   std::shared_ptr<wg::BindGroup> group_;
   std::vector<uint8_t> ctlUp_;   // ai: a control symbol written into SYM
-  // ai: the upload slots (host-visible, lMax_ symbols of 480 B each) and their source blocks (-1 free), the source blocks on the
+  // ai: the upload slots (host-visible, lMax_ symbols of 384 B each) and their source blocks (-1 free), the source blocks on the
   // ai: device, under mu_
   std::vector<std::shared_ptr<wg::Buffer>> slot_;
   std::vector<int64_t> slotOf_;

@@ -41,8 +41,8 @@ class Store {
     std::vector<std::pair<uint32_t, std::vector<uint8_t>>> verified;
     std::vector<uint32_t> sourceBlocks;
   };
-  // ai: The transfer whose description is desc (descLen bytes: a session header's, src/xfer.h, 2026-11-22; a 464-byte
-  // ai: header before 2026-11-20, 460 since 2026-11-21) and whose file is length bytes: its folder resumed where it holds this file's description, else
+  // ai: The transfer whose description is desc (descLen bytes, at most XFER_DESC_MAX, 364: a session header's, src/xfer.h)
+  // ai: and whose file is length bytes: its folder resumed where it holds this file's description, else
   // ai: begun afresh, its output length bytes; false when the store cannot hold it (error says why).
   // ai: open, append and writeOut return false on a failure, which ends the transfer (xfer_rx_core.cpp): a file the
   // ai: store cannot keep whole is never reported received (before 2026-10-03 it was, with 0 bytes or a short file).
@@ -57,9 +57,10 @@ class Store {
   virtual void park() { clear(); }
   // ai: a parked transfer let go, by its id (the transfer in hand is the caller's to clear)
   virtual void forget(const std::string& id) { (void)id; }
-  // ai: one block of source block c (its symbol, then the 460 B payload)
+  // ai: one block of source block c (its symbol, then its XFER_PAYLOAD = 364-byte payload)
   virtual bool append(uint32_t c, uint32_t sym, const uint8_t* payload) = 0;
-  // ai: source block c's stored records (symbol then payload, 472 B each), in arrival order
+  // ai: source block c's stored records (XFER_BLOCK = 376 B each: the symbol in the id's bytes 0 to 4, bytes 5 to 11
+  // ai: zero, then the payload), in arrival order
   virtual std::vector<uint8_t> read(uint32_t c) = 0;
   // ai: source block c's stored records' symbols alone, in arrival order (2026-11-15): a file store keeps them in a file of
   // ai: their own beside the records (4 bytes each), so a source block's distinct symbols are counted from 142 KB, not its 16.8

@@ -141,7 +141,7 @@ double nowMs() { return std::chrono::duration<double, std::milli>(std::chrono::s
 std::string assets() { const char* a = getenv("LIZ_ASSETS"); return a ? a : "out"; }
 // ai: LIZ_SPILL=<dir>: the transfer's spill there (xfer_tx.h: its symbols on disk, no encoder kept), the apps' path
 std::string spill() { const char* a = getenv("LIZ_SPILL"); return a ? a : ""; }
-// ai: count frames of the test stream's blocks from id 0, blocks x 472 B each (id then BLAKE3 of it)
+// ai: count frames of the test stream's blocks from id 0, blocks x 376 B each (id then BLAKE3 of it)
 std::vector<uint8_t> testBlocks(int count, int blocks) {
   std::vector<uint8_t> b(static_cast<size_t>(count) * blocks * XFER_BLOCK);
   for (int t = 0; t < count * blocks; t++) {
