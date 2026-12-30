@@ -75,6 +75,11 @@ const slangTool = () => {
 export const TOOLS = { slangc: slangTool() };
 
 // ai: What a run needs: every one missing, each with where it comes from.
+// ai: LIZ_GEN=web: the web's tree alone (out/web/tree.tar and what it holds: the variants' indexes, the nets' blobs, the
+// ai: decoder's WGSL and the develop's), the site's build: the decoder's SPIR-V still made (a module's name is its recipe's
+// ai: and SPIR-V's hash, its lanes and needs read from it), no MSL, no sender or engine SPIR-V, no web encoder's WGSL
+// ai: (gpu/send_wgsl.mjs is tracked), no setup/send.json or gen.json, and no earlier run's files let go
+const WEB_ONLY = process.env.LIZ_GEN === "web";
 const GPU_TREE = process.env.LIZ_GPU_TREE ?? fileURLToPath(new URL(`../../lizard-android/build/linux/lizard_gpu_tree${EXE}`, HERE));
 if (MAIN) {
   const missing = [
@@ -369,7 +374,7 @@ async function main() {
   // ai: tree written elsewhere)
   const listingText = run(GPU_TREE, ["recipes", fileURLToPath(LIB)]), listing = JSON.parse(listingText);
   const sendText = run(GPU_TREE, ["send"]), send = JSON.parse(sendText);
-  const sendNative = send.modules.filter((m) => m.native), web = send.modules.filter((m) => m.web);
+  const sendNative = WEB_ONLY ? [] : send.modules.filter((m) => m.native), web = WEB_ONLY ? [] : send.modules.filter((m) => m.web);
   // ai: The engine's own shaders, Slang from their files to out/spv/<prefix><name>.spv: core/ingest/ (ingest_: the camera's
   // ai: frame through the YCbCr sampler the host builds for its format, and the raw develop) and core/tx/ (send_: the
   // ai: presenter's expand and Lanczos stretch into RGBA8 storage images, the stream files' packing). Native alone: no WGSL.
@@ -377,6 +382,8 @@ async function main() {
     const dir = new URL(d, HERE);
     return readdirSync(dir).filter((f) => f.endsWith(".slang")).map((f) => ({ src: fileURLToPath(new URL(f, dir)), name: `${pre}${f.replace(/\.slang$/, "")}` }));
   });
+  // ai: the web's alone compiles none of them to SPIR-V (the develop's WGSL is made from its file below)
+  const engineSpvs = WEB_ONLY ? [] : engine;
   // ai: MSL_ONLY: an engine shader the Metal hosts alone run (the Metal presenter's bilinear stretch, which Vulkan's blit
   // ai: makes): its SPIR-V made in a temporary folder for its bindings, and not kept
   const MSL_ONLY = new Set(["send_scale_linear"]);
@@ -397,7 +404,7 @@ async function main() {
     ...keys.map((r) => () => compileRecipe(r.key, { src: r.src, defs: r.defs })),
     ...sendNative.map((m) => () => compileRecipe(m.name, { src: m.src, defs: m.defs }, m.name)),
     ...web.map((m) => () => webWgsl(m.name, { code: { src: m.src, defs: m.defs }, stage: m.web })),
-    ...engine.map((e) => () => engineSpv(e)),
+    ...engineSpvs.map((e) => () => engineSpv(e)),
   ]);
   const compiled = {}, decoder = new Set(), failed = [], byKey = new Map(), netBlobs = new Map(), summary = [];
   let at = 0;
@@ -436,12 +443,12 @@ async function main() {
   // ai: send_plan.h), each native one as out/spv/<name>.spv under its fixed name, their index setup/send.json (the
   // ai: tree's version, each module's recipe: core/tx/gpu_painter.cpp checkSendTree), the web's as WGSL.
   for (const m of sendNative) { const c = take(() => m.name); if (c) compiled[m.name] = c; }
-  put(new URL("setup/send.json", OUT), JSON.stringify({ treeVersion: send.treeVersion, modules: sendNative.map(({ name, src, defs }) => ({ name, src, defs })) }));
+  if (!WEB_ONLY) put(new URL("setup/send.json", OUT), JSON.stringify({ treeVersion: send.treeVersion, modules: sendNative.map(({ name, src, defs }) => ({ name, src, defs })) }));
   // ai: the web encoder's WGSL from the same recipes (webWgsl), into the tree beside the encoder, keyed by the name
   // ai: less send_ (gpu/encoder.mjs SEND_WGSL)
   const wgsl = {};
   for (const m of web) { const t = take(() => `web ${m.name}`); if (t !== null) wgsl[m.name.replace(/^send_/, "")] = t; }
-  if (Object.keys(wgsl).length === web.length) {
+  if (!WEB_ONLY && Object.keys(wgsl).length === web.length) {
     const text = `// The web encoder's WGSL (encoder.mjs): compiled by ../gen/gen.mjs from the sender's Slang (slang/src/send_*.slang,\n// slangc ${SLANG}). Generated: never edited by hand.\nexport const SEND_WGSL = ${JSON.stringify(wgsl, null, 1)};\n`;
     const at = new URL("../gpu/send_wgsl.mjs", HERE);
     if (!existsSync(at) || readFileSync(at, "utf8") !== text) put(at, text);
@@ -449,14 +456,14 @@ async function main() {
   }
   console.log(`sender: ${sendNative.length} kernels`);
   const engineVk = {};
-  for (const { name } of engine) {
+  for (const { name } of engineSpvs) {
     const c = take(() => name);
     if (!c) continue;
     engineVk[name] = c;
     console.log(`engine ${name}: ${MSL_ONLY.has(name) ? "MSL alone" : `${c.bytes} B of SPIR-V`}`);
   }
   // ai: every module and engine shader that compiled to SPIR-V again as MSL (slangMsl), from the same Slang
-  const mslJobs = [
+  const mslJobs = WEB_ONLY ? [] : [
     ...Object.entries(compiled).map(([h, c]) => ({ name: h, args: recipeArgs(c.recipe), vk: c.vk, params: c.params })),
     ...engine.filter(({ name }) => engineVk[name]).map(({ src, name }) => ({ name, args: [src], vk: engineVk[name].vk, params: engineVk[name].params })),
   ];
@@ -497,6 +504,7 @@ async function main() {
   for (const f of failed) console.log(`FAIL ${f.h}\n${f.message}\n`);
   const spvBytes = Object.values(compiled).reduce((a, c) => a + c.bytes, 0);
   console.log(`${modules.size} modules: ${Object.keys(compiled).length} compiled (${(spvBytes / 1024).toFixed(0)} KB of SPIR-V), ${failed.length} failed`);
+  if (WEB_ONLY) { console.log("the web's tree alone (LIZ_GEN=web): no MSL, sender or engine SPIR-V, send.json or gen.json"); if (failed.length) process.exit(1); return; }
   // ai: What an earlier run wrote and this one did not (a module or a blob no setup names now) let go, so a tree
   // ai: copied whole (the desktop's bundle, an install) carries no stale file. Only gen's own names: a file put in
   // ai: spv/ by hand (bench_dot.spv) stays.
