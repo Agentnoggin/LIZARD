@@ -135,9 +135,9 @@
   </details>
   <details class="dev" id="foldPerf"><summary>Performance</summary>
     <div class="grid">
-      <!-- ai: the apps' GPU acceleration: the page decodes with the C alone (its WebGPU decoder went 2026-11-22), so
-           greyed, never kept, as Phase lock -->
-      <label id="decRow">GPU acceleration <select id="dec" disabled data-chips><option selected data-none>Not supported</option></select></label>
+      <!-- ai: the apps' GPU acceleration: On, the GPU decoder over WebGPU once its trial passes (the C until then, and
+           where it fails); Off, the C alone; greyed Off where the browser has no WebGPU -->
+      <label id="decRow">GPU acceleration <select id="dec" data-chips><option value="gpu" selected>On</option><option value="cpu">Off</option></select></label>
     </div>
   </details>
   <!-- ai: Developer Tools ("Advanced" until 2026-10-03): the lab line and the readouts (no replay recording since

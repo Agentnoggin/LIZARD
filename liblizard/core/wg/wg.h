@@ -1,5 +1,6 @@
 // ai: wg: the part of WebGPU the decoder's host uses, over Vulkan, or over Metal on Apple's systems (2026-11-25,
-// ai: wg_metal.mm, in place of Vulkan through MoltenVK: one backend a build, LIZ_VK or LIZ_METAL). The host keeps
+// ai: wg_metal.mm, in place of Vulkan through MoltenVK), or over the browser's WebGPU in wasm (2026-12-28, wg_webgpu.cpp,
+// ai: Emscripten's emdawnwebgpu): one backend a build, LIZ_VK, LIZ_METAL or LIZ_WEBGPU. The host keeps
 // ai: WebGPU's rules (it was first written for WebGPU) here rather than in every caller:
 // ai:   - every buffer and texture reads as zeros until written (a fill at creation);
 // ai:   - queue writes land before the commands of the next submit and after everything submitted before them;
@@ -8,7 +9,12 @@
 // ai:   - textures are 2D arrays of r8unorm, sampled with textureLoad, kept in the GENERAL layout for their life;
 // ai:   - timestamps come back in nanoseconds.
 // ai: A kernel reaches either as gen writes it (liblizard/gen/gen.mjs, one Slang source): SPIR-V, or MSL with its
-// ai: binding map (readModule).
+// ai: binding map (readModule), or WGSL (WebGPU), its bindings Vulkan's in group 0.
+// ai: WebGPU in a browser answers on its thread's event loop alone, so on LIZ_WEBGPU nothing waits: a Ticket's done()
+// ai: turns true once the submit and the maps of the MAP_READ buffers it copied into have come back (each mapped
+// ai: as it is submitted, its bytes copied out as the map answers), read() hands those bytes over at once, and wait()
+// ai: throws on a submit not yet done; the device is asked for first (openWebGPU), then made (Device::create). One
+// ai: thread records, submits and polls, the one that opened the device (a WebGPU object is its creating thread's).
 // ai: Threads: one thread at a time records and submits (the decoder's: encoder(), an Encoder's commands, submit(),
 // ai: flush()), and the command pool is touched by that thread alone. Any thread may create and destroy buffers and
 // ai: textures, write a buffer and drop a Ticket: the pending writes and fills and the queue are under `mu`, and a
@@ -24,7 +30,9 @@
 // ai: ticket and, on the host-luma path, recorded and submitted its uploads, against the decoder thread on the
 // ai: same pool and queue; the 4090 lost the device once in a run of the receiver on it, Xid 69.)
 #pragma once
-#if defined(__APPLE__)
+#if defined(__EMSCRIPTEN__)
+#define LIZ_WEBGPU 1   // ai: the handles in the void* fields below (`mtl`, `queue`, `cb`, ...) are WebGPU's here
+#elif defined(__APPLE__)
 #define LIZ_METAL 1
 #else
 #define LIZ_VK 1
@@ -99,7 +107,7 @@ enum class Kind : uint8_t { Other, Integrated, Discrete, Virtual, Cpu };
 struct Module {
   std::string name;
   std::vector<uint32_t> spirv;
-  std::string msl, entry;
+  std::string msl, entry;   // ai: msl: the WGSL, on WebGPU
   uint32_t local[3] = {1, 1, 1};
   struct Slot { char kind; uint32_t index; };
   std::vector<std::vector<Slot>> bind;   // ai: by Vulkan binding; empty where the kernel declares none
@@ -126,8 +134,11 @@ struct Buffer {
 #endif
   uint64_t size = 0;
   uint32_t usage = 0;
-  uint8_t* mapped = nullptr;   // ai: MAP_READ buffers, host-visible and mapped for life
+  uint8_t* mapped = nullptr;   // ai: MAP_READ buffers, host-visible and mapped for life (WebGPU: the host's copy)
   bool coherent = true;
+#if LIZ_WEBGPU
+  int mapping = 0;   // ai: maps asked for and not yet answered: read() refuses the buffer until they are
+#endif
   std::string id;
   ~Buffer();
 };
@@ -234,6 +245,9 @@ struct Encoder {
   QuerySet* passQs = nullptr;
   int passEnd = -1;
   std::vector<QuerySet*> reset;     // ai: query sets reset at the head of this command buffer
+#if LIZ_WEBGPU
+  std::vector<Buffer*> reads;       // ai: the MAP_READ buffers this command buffer writes, mapped as it is submitted
+#endif
   const Pipeline* pipe = nullptr;
 
   void beginComputePass(QuerySet* qs = nullptr, int begin = -1, int end = -1);
@@ -266,7 +280,7 @@ struct Ticket {
   VkFence fence = VK_NULL_HANDLE;
   VkCommandBuffer cbs[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
 #else
-  void* cb = nullptr;    // ai: id<MTLCommandBuffer>
+  void* cb = nullptr;    // ai: id<MTLCommandBuffer>; WebGPU: the submit's state its callbacks update
   void* sem = nullptr;   // ai: dispatch_semaphore_t
   bool finished = false;
 #endif
@@ -435,6 +449,17 @@ struct Device {
 
 #if LIZ_VK
 void check(VkResult r, const char* what);
+#endif
+#if LIZ_WEBGPU
+// ai: The browser's adapter and device asked for (high performance; the limits the decoder needs at the adapter's
+// ai: own, timestamps where offered), then done("") on this thread's event loop, or done(why) where there is none.
+// ai: Device::create takes the device it made, once; another device is another openWebGPU.
+void openWebGPU(std::function<void(const std::string& error)> done);
+// ai: WebGPU's uncaptured errors so far (validation, out of memory), each logged through the device's log
+int webgpuErrors();
+// ai: wake called on this thread after each of the device's answers (a submit's work done, a map, the device lost),
+// ai: so a host stepped from the event loop sleeps while it waits on the device and steps again on its answer
+void webgpuOnAnswer(std::function<void()> wake);
 #endif
 
 }  // namespace wg

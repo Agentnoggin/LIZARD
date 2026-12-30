@@ -12,7 +12,7 @@
 struct P5Block { uint cap; uint gx; uint gy; uint p0; float4 modules; };
 [[vk::binding(7, 0)]] ConstantBuffer<P5Block> P;
 
-[[vk::binding(8, 0)]] RWStructuredBuffer<uint> args2;
+[[vk::binding(8, 0)]] RWStructuredBuffer<Atomic<uint>> args2;
 struct R2TBlock { uint4 d[int(R2_N)]; };
 [[vk::binding(9, 0)]] ConstantBuffer<R2TBlock> R2;
 [numthreads(256, 1, 1)]
@@ -30,7 +30,7 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
       if (t.w > 2u) { break; }
       // the other frames' workgroups take the maximum of the same word: the store atomic too
       uint old;
-      if (c == t.w) { InterlockedMax(args2[3u * li + c], t[c] * (f + 1u)); } else { InterlockedExchange(args2[3u * li + c], t[c], old); }
+      if (c == t.w) { args2[3u * li + c].max(t[c] * (f + 1u)); } else { args2[3u * li + c].store(t[c]); }
     }
   }
   uint na = RING_COUNT * P.gx * P.gy;

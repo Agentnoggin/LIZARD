@@ -1,5 +1,6 @@
 // Defines (core/dec/build.cpp Finder): K, TR_L, TR_MAX, TR_STEP, BAND0 (band cell 0's middle along from a corner),
 // TRACE_DEPTH (the line's inner edge: the layout's, layout.h OB_THIN_GAP).
+#include "lib/sync.slang"
 #include "lib/frame.slang"
 #include "lib/convert.slang"
 #include "lib/level_bindings.slang"
@@ -60,8 +61,7 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
   // the quad's slot read by one lane and handed on through workgroup memory, so the early return is one the whole
   // workgroup takes together, uniform control flow for the barriers below; the slot is this workgroup's own
   if (li == 0u) { qmS = quads[base + 4u]; }
-  GroupMemoryBarrierWithGroupSync();
-  float4 qm = qmS;
+  UNIFORM_LOAD(float4 qm, qmS)
   if (F.valid > 1u || F.valid == 0u || !(qm.w == 4.0 || qm.w == 5.0)) { return; }
   float3 ax = bendAxis(F);
   uint side = tr >> 1u;
@@ -138,8 +138,7 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
     // one lane's OR of the tracks' words handed on through workgroup memory, so the loop's end is one the whole
     // workgroup takes together, uniform control flow for the barriers that follow
     if (li == 0u) { uint a = 0u; for (uint t = 0u; t < 8u; t++) { a |= alive[t]; } anyAlive = a; }
-    GroupMemoryBarrierWithGroupSync();
-    uint alive0 = anyAlive;
+    UNIFORM_LOAD(uint alive0, anyAlive)
     if (alive0 == 0u) { break; }
   }
   if (j == 0u) { tn[tr] = np; }

@@ -10,6 +10,13 @@
 // ai: finished file filed into the received files (lizard-files/<id>/data and meta.json, the layout lizard-web/library.mjs
 // ai: reads), a packed one unpacked as it is filed (core/tx/pack.h). The web's in-tree interface, as src/wasm.c is the
 // ai: codec's: no stable interface.
+// ai: The GPU decoder (2026-12-28): core/rx/receiver.h's GPU receiver, stepped (ReceiverConfig::stepped), over the
+// ai: browser's WebGPU (core/wg/wg_webgpu.cpp) on this module's own thread, the one whose event loop WebGPU answers on,
+// ai: into the same transfer, its frames answered as the pool's are. The page asks for the device (lizw_gpu_open), hands
+// ai: over the tree (lizw_gpu_tree: gen's out/web/tree.tar, every variant's, read where it lies), makes the receiver
+// ai: (lizw_rx_gpu: its forms' trial begun) and turns it (lizw_rx_step) from its event loop; the pool decodes until the
+// ai: trial passes (lizw_rx_gpu_state), then every frame offered goes to the GPU, and back to the pool where the trial
+// ai: or the device fails.
 #include <emscripten.h>
 #include <emscripten/console.h>
 #include <emscripten/wasmfs.h>
@@ -24,11 +31,15 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "pool.h"
 #include "pack.h"
+#include "receiver.h"
+#include "wg.h"
 #include "xfer_rx.h"
+#include "lizard.h"
 
 extern "C" {
 #include "internal.h"   // ai: ob_luma, the codec's RGBA to luma
@@ -43,11 +54,51 @@ namespace {
 // ai: every picture of the ladder (core/rx/receiver.cpp CPU_NMAX)
 constexpr int NMAX = LIZARD_N_MAX;
 // ai: a frame's summary, RES doubles (lizw_rx_results): tag, decode ms, found, ring, the picture n, word read, version,
-// ai: the four counts, fps, delay, the quad's eight coordinates, the pilots' sub-channels read, then the judge's verdict
-// ai: (seen, bad, judged, fresh, test) and the blocks verified
-enum { R_TAG, R_MS, R_FOUND, R_RING, R_N, R_WORD, R_VERSION, R_COUNT, R_FPS = R_COUNT + 4, R_DELAY, R_QUAD, R_PILOT = R_QUAD + 8,
-       R_SEEN, R_BAD, R_JUDGED, R_FRESH, R_TEST, R_BLOCKS, RES = 32 };
-static_assert(R_BLOCKS < RES, "a frame's summary fits RES doubles");
+// ai: the six tiers' counts (src/fmt.h's order; the first four alone until 2026-12-28), fps, delay, the quad's eight
+// ai: coordinates, the pilots' sub-channels read, then the judge's verdict (seen, bad, judged, fresh, test), the blocks
+// ai: verified, dropped (the GPU's: let go undecoded, every other field empty) and the decoder (1 the GPU's)
+enum { R_TAG, R_MS, R_FOUND, R_RING, R_N, R_WORD, R_VERSION, R_COUNT, R_FPS = R_COUNT + 6, R_DELAY, R_QUAD, R_PILOT = R_QUAD + 8,
+       R_SEEN, R_BAD, R_JUDGED, R_FRESH, R_TEST, R_BLOCKS, R_DROPPED, R_GPU, RES = 32 };
+static_assert(R_GPU < RES, "a frame's summary fits RES doubles");
+
+// ai: the GPU's device as the page asked for it (lizw_gpu_open) and the tree it handed over (lizw_gpu_tree)
+enum { GPU_IDLE = 0, GPU_ASKING = 1, GPU_OPENED = 2, GPU_FAILED = -1 };
+int gpuDevice = GPU_IDLE;
+std::string gpuWhy;
+std::vector<uint8_t> tree;
+std::unordered_map<std::string, std::pair<size_t, size_t>> treeFiles;   // ai: path: offset, size in tree
+
+// ai: the tree indexed where it lies (the library's own reader, liz_untar): every plain file by its path; "" or why not
+std::string indexTree() {
+  treeFiles.clear();
+  liz_untar* u = liz_untar_new();
+  if (!u) return "no memory";
+  size_t at = 0;
+  std::string why;
+  for (;;) {
+    const size_t n = size_t(std::min<int64_t>(liz_untar_want(u), int64_t(tree.size() - at)));
+    const int r = liz_untar_take(u, tree.data() + at, n);
+    at += n;
+    if (r == LIZ_UNTAR_END) break;
+    if (r < 0) { why = std::string("the GPU tree's tar: ") + liz_last_error(); break; }
+    if (r == LIZ_UNTAR_ENTRY) {
+      int dir = 0;
+      int64_t size = 0;
+      const char* path = liz_untar_entry(u, &dir, &size);
+      if (uint64_t(size) > tree.size() - at) { why = "the GPU tree's tar is cut short"; break; }
+      if (!dir) treeFiles[path] = {at, size_t(size)};
+      at += size_t(size);
+    }
+  }
+  liz_untar_free(u);
+  return why;
+}
+std::vector<uint8_t> readTree(const std::string& rel) {
+  auto it = treeFiles.find(rel);
+  if (it == treeFiles.end()) throw wg::Error("the GPU tree has no " + rel);
+  const uint8_t* p = tree.data() + it->second.first;
+  return std::vector<uint8_t>(p, p + it->second.second);
+}
 
 std::string jstr(const std::string& s) {
   std::string o = "\"";
@@ -62,7 +113,7 @@ std::string jstr(const std::string& s) {
 }  // namespace
 
 struct lizw_rx {
-  std::unique_ptr<XferRx> xfer;
+  std::shared_ptr<XferRx> xfer;
   std::unique_ptr<CpuPool> pool;
   std::mutex mu;                  // ai: the results not yet taken
   std::vector<double> results;
@@ -70,6 +121,17 @@ struct lizw_rx {
   std::atomic<int> inflight{0};     // ai: frames offered and not yet answered: a worker is idle while fewer than the pool's size
   std::string json, store;
   std::vector<uint8_t> luma;        // ai: lizw_rx_luma's
+  std::unique_ptr<Receiver> gpu;    // ai: the GPU decoder (lizw_rx_gpu), stepped on the engine's thread
+  std::string gpuWhy;               // ai: why it decodes nothing (its trial refused, the device lost), once it does not
+  // ai: a frame's summary into the results, the engine's thread told once until it takes them (lizw_rx_results)
+  void answer(const double* s) {
+    {
+      std::lock_guard<std::mutex> l(mu);
+      results.insert(results.end(), s, s + RES);
+    }
+    if (!woken.exchange(true)) MAIN_THREAD_ASYNC_EM_ASM({ if (globalThis.lizwWake) globalThis.lizwWake(); });
+  }
+  bool onGpu() const { return gpu && gpu->decoding(); }
 };
 
 extern "C" {
@@ -99,7 +161,7 @@ EMSCRIPTEN_KEEPALIVE lizw_rx* lizw_rx_new(const char* storeDir, int fixed, int c
     r->store = storeDir ? storeDir : "";
     // ai: the transfer's and the pool's lines (a store's failure, a decoder added or parked) to the console, from any thread
     const auto log = [](const std::string& line) { emscripten_console_log(line.c_str()); };
-    r->xfer = std::make_unique<XferRx>(r->store, log);
+    r->xfer = std::make_shared<XferRx>(r->store, log);
     lizw_rx* p = r.get();
     r->pool = std::make_unique<CpuPool>(NMAX, ceiling, fixed, [p](CpuFrameOut&& o) {
       const int nb = o.blockBytes ? int(o.blocks.size() / size_t(o.blockBytes)) : 0;
@@ -109,18 +171,13 @@ EMSCRIPTEN_KEEPALIVE lizw_rx* lizw_rx_new(const char* storeDir, int fixed, int c
       double s[RES] = {};
       s[R_TAG] = double(o.tag); s[R_MS] = o.ms; s[R_FOUND] = o.found; s[R_RING] = o.ring; s[R_N] = o.n; s[R_WORD] = o.hasWord;
       s[R_VERSION] = o.version;
-      for (int k = 0; k < 4; k++) s[R_COUNT + k] = o.count[k];
+      for (int k = 0; k < 6; k++) s[R_COUNT + k] = o.count[k];
       s[R_FPS] = o.fps; s[R_DELAY] = o.delay;
       for (int k = 0; k < 8; k++) s[R_QUAD + k] = o.quad[k];
       s[R_PILOT] = o.pilotSubch;
       s[R_SEEN] = v.seen; s[R_BAD] = v.bad; s[R_JUDGED] = v.judged; s[R_FRESH] = v.fresh; s[R_TEST] = v.test; s[R_BLOCKS] = nb;
-      {
-        std::lock_guard<std::mutex> l(p->mu);
-        p->results.insert(p->results.end(), s, s + RES);
-      }
       p->inflight--;
-      // ai: the engine's thread told once until it takes what is waiting (lizw_rx_results)
-      if (!p->woken.exchange(true)) MAIN_THREAD_ASYNC_EM_ASM({ if (globalThis.lizwWake) globalThis.lizwWake(); });
+      p->answer(s);
     }, log);
     return r.release();
   } catch (const std::exception&) {
@@ -131,6 +188,7 @@ EMSCRIPTEN_KEEPALIVE lizw_rx* lizw_rx_new(const char* storeDir, int fixed, int c
 // ai: the decoders stopped and joined (each frame in hand answered) before the transfer they feed goes
 EMSCRIPTEN_KEEPALIVE void lizw_rx_free(lizw_rx* r) {
   if (!r) return;
+  r->gpu.reset();
   r->pool->stop();
   r->pool.reset();
   delete r;
@@ -140,13 +198,25 @@ EMSCRIPTEN_KEEPALIVE void lizw_rx_free(lizw_rx* r) {
 // ai: before the call returns: 1 taken, 0 every decoder busy (the frame lost: lizw_rx_lost). ax, ay: the camera's optical
 // ai: axis in the crop (NaN: its centre). tag: the page's (a number exact to 2^53).
 EMSCRIPTEN_KEEPALIVE int lizw_rx_offer(lizw_rx* r, const uint8_t* plane, int stride, int x, int y, int w, int h, double tag, float ax, float ay) {
+  if (r->onGpu()) {
+    // ai: the crop whole (no crop of the receiver's own), copied into the decoder's staging as it is pushed; answered
+    // ai: decoded or dropped (FrameReport::dropped)
+    CameraFrame f;
+    f.luma = plane + size_t(y) * size_t(stride) + size_t(x);
+    f.width = uint32_t(w); f.height = uint32_t(h); f.stride = uint32_t(stride);
+    f.tag = uint64_t(tag); f.whole = true;
+    r->inflight++;
+    r->gpu->push(f);
+    return 1;
+  }
   r->inflight++;
   if (r->pool->offer(plane, uint32_t(stride), uint32_t(x), uint32_t(y), uint32_t(w), uint32_t(h), uint64_t(tag), 0, ax, ay)) return 1;
   r->inflight--;
   return 0;
 }
-// ai: 1 where a decoder is idle now (a frame offered would be taken), so the caller copies no frame for nothing
-EMSCRIPTEN_KEEPALIVE int lizw_rx_room(lizw_rx* r) { return r->inflight.load() < r->pool->size(); }
+// ai: 1 where a decoder is idle now (a frame offered would be taken), so the caller copies no frame for nothing; the
+// ai: GPU's room its staging's (it drops what it cannot stage, answered as dropped)
+EMSCRIPTEN_KEEPALIVE int lizw_rx_room(lizw_rx* r) { return r->onGpu() || r->inflight.load() < r->pool->size(); }
 // ai: a luma buffer of n bytes the engine keeps (a frame's copy before an offer), its address; grown, never shrunk
 EMSCRIPTEN_KEEPALIVE uint8_t* lizw_rx_luma(lizw_rx* r, int n) { if (size_t(n) > r->luma.size()) r->luma.resize(size_t(n)); return r->luma.data(); }
 // ai: n RGBA pixels at rgba as luma at out, the codec's formula (src/acquire.c ob_luma: a canvas grab's frame)
@@ -163,7 +233,9 @@ EMSCRIPTEN_KEEPALIVE int lizw_rx_results(lizw_rx* r, double* out, int cap) {
   return n;
 }
 EMSCRIPTEN_KEEPALIVE int lizw_rx_res(void) { return RES; }
-EMSCRIPTEN_KEEPALIVE int lizw_rx_size(lizw_rx* r) { return r->pool->size(); }
+// ai: the frames the page may hand over unanswered: the pool's workers, or the GPU's staging (STAGE_BATCHES batches, as
+// ai: the GPU receiver holds at most; core/rx/receiver.cpp)
+EMSCRIPTEN_KEEPALIVE int lizw_rx_size(lizw_rx* r) { return r->onGpu() ? 64 : r->pool->size(); }
 EMSCRIPTEN_KEEPALIVE int lizw_rx_ceiling(lizw_rx* r) { return r->pool->ceiling(); }
 // ai: the pool's policy (cpu/pool.h): a frame lost to busy decoders (repeatShare: the last second's decoded frames that
 // ai: carried nothing new), and a second passed with busySkips frames so lost
@@ -288,5 +360,87 @@ EMSCRIPTEN_KEEPALIVE uint8_t* lizw_unpack(const uint8_t* p, double n, double* le
   *len = out ? double(size) : 0;
   return out;
 }
+
+// ai: The GPU's device asked for; its answer comes on this thread's event loop (lizw_gpu_device: 2, or -1 with
+// ai: lizw_gpu_why). Once a page.
+EMSCRIPTEN_KEEPALIVE int lizw_gpu_open(void) {
+  if (gpuDevice != GPU_IDLE) return -1;
+  gpuDevice = GPU_ASKING;
+  // ai: each of the device's answers wakes the page's worker (lizwGpuWake: the GPU's next turn at once), so a turn
+  // ai: waiting on the device sleeps until it answers rather than turning again and again
+  wg::webgpuOnAnswer([] { EM_ASM({ if (globalThis.lizwGpuWake) globalThis.lizwGpuWake(); }); });
+  wg::openWebGPU([](const std::string& why) {
+    gpuWhy = why;
+    gpuDevice = why.empty() ? GPU_OPENED : GPU_FAILED;
+    if (!why.empty()) emscripten_console_log(("gpu: " + why).c_str());
+  });
+  return 0;
+}
+EMSCRIPTEN_KEEPALIVE int lizw_gpu_device(void) { return gpuDevice; }
+EMSCRIPTEN_KEEPALIVE const char* lizw_gpu_why(void) { return gpuWhy.c_str(); }
+EMSCRIPTEN_KEEPALIVE int lizw_gpu_errors(void) { return wg::webgpuErrors(); }
+
+// ai: The GPU's tree (n bytes at p, copied): 0, or -1 with lizw_gpu_why.
+EMSCRIPTEN_KEEPALIVE int lizw_gpu_tree(const uint8_t* p, size_t n) {
+  tree.assign(p, p + n);
+  const std::string why = indexTree();
+  if (why.empty()) return 0;
+  tree.clear(); treeFiles.clear(); gpuWhy = why;
+  return -1;
+}
+
+// ai: The GPU decoder made for r on the opened device over the tree, its trial begun (stepped: lizw_rx_step moves it
+// ai: on): 0, or -1 with lizw_rx_gpu_why.
+EMSCRIPTEN_KEEPALIVE int lizw_rx_gpu(lizw_rx* r) {
+  r->gpuWhy.clear();
+  if (gpuDevice != GPU_OPENED) { r->gpuWhy = "no WebGPU device"; return -1; }
+  if (treeFiles.empty()) { r->gpuWhy = "no GPU tree"; return -1; }
+  ReceiverConfig c;
+  c.decoder = "gpu";
+  c.stepped = true;
+  c.readAssets = readTree;
+  c.log = [](const std::string& line) { emscripten_console_log(("gpu: " + line).c_str()); };
+  c.onFrame = [r](const FrameReport& f) {
+    double s[RES] = {};
+    s[R_TAG] = double(f.tag); s[R_MS] = f.ms; s[R_FOUND] = f.found; s[R_RING] = f.ring; s[R_N] = f.n; s[R_WORD] = f.hasWord;
+    s[R_VERSION] = f.version;
+    for (int k = 0; k < 6; k++) s[R_COUNT + k] = f.count[k];
+    s[R_FPS] = f.fps; s[R_DELAY] = f.delay;
+    for (int k = 0; k < 8; k++) s[R_QUAD + k] = f.quad[k];
+    s[R_PILOT] = f.pilotSubch;
+    s[R_SEEN] = f.seen; s[R_BAD] = f.bad; s[R_JUDGED] = f.judged; s[R_FRESH] = f.fresh; s[R_TEST] = f.test; s[R_BLOCKS] = f.blocks;
+    s[R_DROPPED] = f.dropped; s[R_GPU] = 1;
+    r->inflight--;
+    r->answer(s);
+  };
+  try {
+    r->gpu = Receiver::create(c, [](uint64_t) {}, r->xfer);
+  } catch (const std::exception& e) {
+    r->gpu.reset();
+    r->gpuWhy = e.what();
+    return -1;
+  }
+  return 0;
+}
+
+// ai: r's GPU decoder moved on as far as it goes without waiting: the ms until it wants another turn (a frame offered
+// ai: may want one sooner), -1 where r has none. One that has failed is let go (lizw_rx_gpu_state -1, the pool's again).
+EMSCRIPTEN_KEEPALIVE double lizw_rx_step(lizw_rx* r) {
+  if (!r->gpu) return -1;
+  const double ms = r->gpu->step();
+  const std::string why = r->gpu->failure();
+  if (!why.empty()) {
+    r->gpuWhy = why;
+    emscripten_console_log(("gpu: " + why + "; the C decodes").c_str());
+    r->gpu.reset();
+    return -1;
+  }
+  return ms;
+}
+// ai: r's GPU decoder let go (GPU acceleration off): the pool decodes; frames it held are answered as dropped
+EMSCRIPTEN_KEEPALIVE void lizw_rx_gpu_free(lizw_rx* r) { r->gpu.reset(); r->gpuWhy.clear(); }
+// ai: 0 none, 1 its trial running, 2 decoding, -1 refused or failed (lizw_rx_gpu_why)
+EMSCRIPTEN_KEEPALIVE int lizw_rx_gpu_state(lizw_rx* r) { return r->gpu ? (r->gpu->decoding() ? 2 : 1) : r->gpuWhy.empty() ? 0 : -1; }
+EMSCRIPTEN_KEEPALIVE const char* lizw_rx_gpu_why(lizw_rx* r) { return r->gpuWhy.c_str(); }
 
 }  // extern "C"

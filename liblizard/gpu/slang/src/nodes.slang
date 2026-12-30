@@ -63,7 +63,7 @@ groupshared float psv[ITEMS];
 groupshared float psv2[ITEMS];
 groupshared float psev[ITEMS];
 groupshared float ncc[225];
-groupshared uint best;
+groupshared Atomic<uint> best;
 #if NODES_CENTRED
 groupshared float4 wm0;
 #endif
@@ -107,7 +107,7 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
   float spacing = NODES_SPACING;
   uint ratioN = NODES_RATIO;
   float2 origin = floor(node.xy - HALF_WINDOW) + float2(0.5 / SUB_F);
-  if (li == 0u) { best = 0u; }
+  if (li == 0u) { best.store(0u); }
   uint nq = R.base[pick.x] + n;
   float tse = float(R.light[nq >> 2u][nq & 3u]);
   float tse2 = tse;
@@ -157,11 +157,11 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
     float cov = sev - tse * sv / k;
     float den = sqrt(max((tse2 - tse * tse / k) * (sv2 - sv * sv / k), 1e-12));
     ncc[o] = cov / den;
-    InterlockedMax(best, (f2u(clamp(ncc[o] + 1.0, 0.0, 1.999) * 4000000.0) << 8u) | o);
+    best.max((f2u(clamp(ncc[o] + 1.0, 0.0, 1.999) * 4000000.0) << 8u) | o);
   }
   GroupMemoryBarrierWithGroupSync();
   if (li == 0u) {
-    uint b = best & 255u;
+    uint b = best.load() & 255u;
     int bx = int(b % gridW);
     int by = int(b / gridW);
     float v = ncc[b];

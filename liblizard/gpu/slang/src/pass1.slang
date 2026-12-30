@@ -35,7 +35,7 @@ struct ParamsBlock { uint yStride; uint partStride; uint size; float m2; float s
 [[vk::binding(2, 0)]] StructuredBuffer<float2> tw;
 [[vk::binding(3, 0)]] RWStructuredBuffer<float4> part;
 [[vk::binding(4, 0)]] RWStructuredBuffer<YB_T> yb;
-[[vk::binding(5, 0)]] RWStructuredBuffer<uint> counts;
+[[vk::binding(5, 0)]] RWStructuredBuffer<Atomic<uint>> counts;
 struct MapRec { float m[16]; };
 [[vk::binding(7, 0)]] StructuredBuffer<MapRec> maps;
 [[vk::binding(8, 0)]] StructuredBuffer<float4> resid;
@@ -276,5 +276,5 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
   }
-  if (tid == 0u) { InterlockedAdd(counts[f * 8u + 0u], 4u); }
+  if (tid == 0u) { counts[f * 8u + 0u].add(4u); }
 }

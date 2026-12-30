@@ -8,8 +8,8 @@
 // ai: (lizard_gpu_tree send, core/tx/send_plan.h), compiled into the same out/spv; the web's encoder runs the WGSL
 // ai: slangc writes from the same recipes (webWgsl, gpu/send_wgsl.mjs). The engine's own shaders (core/ingest/*.slang, core/tx/*.slang: the camera's ingest, the
 // ai: presenter's stretch and expand, the stream files' packing) are Slang too, compiled from their files. Every kernel's
-// ai: source is Slang since 2026-11-24 (the decoder's GLSL and the sender's WGSL before it; the decoder's WGSL twins went
-// ai: 2026-10-31, archive/webgpu-decoder/).
+// ai: source is Slang since 2026-11-24 (the decoder's GLSL and the sender's WGSL before it; the decoder's hand-made WGSL
+// ai: twins went 2026-10-31, archive/webgpu-decoder/; its WGSL is slangc's from the same recipes since 2026-12-28).
 //
 // ai: A variant is (precision, subgroups): precision int8 (the int8 proposer, the classifier f16 with its int8 twin
 // ai: built beside), f16 or f32, subgroups whether the classifier reduces by shuffles; each holds the back half at
@@ -24,7 +24,8 @@
 // ai: constants), out/spv/<name>.spv (a decoder module's <name> 16 hex of its recipe's key and its SPIR-V, so a module
 // ai: keeps its name while its SPIR-V does; a sender's send_<k>), ingest_<name>.spv and send_<name>.spv (the engine's);
 // ai: the same modules as Metal Shading Language for the Apple hosts, out/msl/<name>.metal with its binding map
-// ai: out/msl/<name>.json (`slangMsl`); out/gen.json (the variants, the modules, the gpu sources' hash that made them).
+// ai: out/msl/<name>.json (`slangMsl`); the decoder's modules as WGSL for the web's WebGPU backend, out/wgsl/<name>.wgsl
+// ai: (`slangWgsl`; not the int16 forms); out/gen.json (the variants, the modules, the gpu sources' hash that made them).
 // ai: The lab's scripts read a made tree from lizard_gpu_tree dump.
 // ai: Needs, each checked before anything runs: the host's tool lizard_gpu_tree (LIZ_GPU_TREE, else
 // ai: lizard-android/build/linux's: lizard-android/build.sh gen builds it first); slang 2026.22's slangc
@@ -297,7 +298,39 @@ async function slangMsl(srcArgs, name, vk, spvParams = []) {
     return { bytes: Buffer.byteLength(text) };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
-// ai: the MSL jobs, run together at the end (a slangc a core)
+// ai: The web's decoder: a module as WGSL, out/wgsl/<name>.wgsl, from the same recipe (the WebGPU backend,
+// ai: core/wg/wg_webgpu.cpp, reads it by name; its bindings Vulkan's numbers in group 0, the decoder having no push
+// ai: constants). Not for a module that needs int16 (WGSL has no 16-bit integers; the host leaves those out wherever
+// ai: the device lacks the feature, core/dec/setup.cpp).
+function slangWgsl(srcArgs, name) {
+  const dir = mkdtempSync(join(tmpdir(), "liz-wgsl-")), w = join(dir, `${name}.wgsl`);
+  try {
+    run(TOOLS.slangc, [...srcArgs, "-target", "wgsl", "-entry", "main", "-stage", "compute", "-warnings-as-errors", "all", "-warnings-disable", "41012,56005", ...SLANG_OPT, "-o", w]);
+    const text = readFileSync(w, "utf8");
+    put(new URL(`wgsl/${name}.wgsl`, OUT), text);
+    return { bytes: Buffer.byteLength(text) };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+// ai: A ustar archive of [path, bytes] pairs (paths under 100 bytes, plain files, mode 0644, time 0: the same tree
+// ai: makes the same bytes)
+function tarOf(files) {
+  const parts = [];
+  for (const [path, data] of files) {
+    const h = Buffer.alloc(512);
+    const field = (off, len, v) => h.write(v, off, len, "ascii");
+    const oct = (off, len, n) => field(off, len, n.toString(8).padStart(len - 1, "0") + "\0");
+    if (Buffer.byteLength(path) >= 100) throw new Error(`a tar path past 99 bytes: ${path}`);
+    field(0, 100, path); oct(100, 8, 0o644); oct(108, 8, 0); oct(116, 8, 0); oct(124, 12, data.byteLength); oct(136, 12, 0);
+    h.fill(" ", 148, 156); field(156, 1, "0"); field(257, 8, "ustar\x0000");
+    let sum = 0;
+    for (const b of h) sum += b;
+    field(148, 8, sum.toString(8).padStart(6, "0") + "\0 ");
+    parts.push(h, data, Buffer.alloc((512 - (data.byteLength % 512)) % 512));
+  }
+  parts.push(Buffer.alloc(1024));
+  return Buffer.concat(parts);
+}
+// ai: the MSL and WGSL jobs, run together at the end (a slangc a core)
 async function pool(jobs, n = availableParallelism()) {
   const out = new Array(jobs.length);
   let next = 0;
@@ -326,11 +359,11 @@ function sourcesHash(listings, nets, engine) {
 }
 
 async function main() {
-  for (const d of ["setup", "slang", "spv", "msl", "blobs"]) mkdirSync(new URL(`${d}/`, OUT), { recursive: true });
+  for (const d of ["setup", "slang", "spv", "msl", "wgsl", "web", "blobs"]) mkdirSync(new URL(`${d}/`, OUT), { recursive: true });
   // ai: the recipes each variant's setup names, from the host's own code (LIZ_GEN_CAP=<n>: SELECT's cap, the lab's, for a
   // ai: tree written elsewhere)
   const listingText = run(GPU_TREE, ["recipes", fileURLToPath(LIB)]), listing = JSON.parse(listingText);
-  const compiled = {}, failed = [], byKey = new Map(), netBlobs = new Map(), summary = [];
+  const compiled = {}, decoder = new Set(), failed = [], byKey = new Map(), netBlobs = new Map(), summary = [];
   const netHash = new Map();
   for (const [variant, L] of Object.entries(listing.variants)) {
     const nets = {};
@@ -350,6 +383,7 @@ async function main() {
       const c = byKey.get(r.key);
       if (!c) continue;
       compiled[c.name] = c;
+      decoder.add(c.name);
       index.push({ src: r.src, defs: r.defs, name: c.name, ...slangFacts(c.name) });
     }
     index.sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
@@ -415,6 +449,36 @@ async function main() {
   let mslBytes = 0;
   mslDone.forEach((r, k) => { if (r.e) { if (!r.e.tool && !/^\w+: /.test(r.e.message)) throw r.e; failed.push({ h: `msl ${mslJobs[k].name}`, message: r.e.message }); } else mslBytes += r.ok.bytes; });
   console.log(`MSL: ${mslDone.filter((r) => r.ok).length} of ${mslJobs.length} modules, ${(mslBytes / 1024).toFixed(0)} KB`);
+  // ai: the decoder's modules as WGSL for the web (slangWgsl), every one but those needing int16
+  // ai: and the decoder's develop (enqueueRaw), an engine shader the front half builds
+  const wgslJobs = [...decoder].filter((h) => !slangFacts(h).needs?.includes("int16")).map((h) => ({ name: h, args: recipeArgs(compiled[h].recipe) }));
+  for (const { src, name } of engine) if (name === "ingest_develop") wgslJobs.push({ name, args: [src] });
+  const wgslDone = await pool(wgslJobs.map((j) => () => slangWgsl(j.args, j.name)));
+  let wgslBytes = 0;
+  wgslDone.forEach((r, k) => { if (r.e) { if (!r.e.tool) throw r.e; failed.push({ h: `wgsl ${wgslJobs[k].name}`, message: r.e.message }); } else wgslBytes += r.ok.bytes; });
+  console.log(`WGSL: ${wgslDone.filter((r) => r.ok).length} of ${wgslJobs.length} modules, the decoder's and its develop (${decoder.size + 1 - wgslJobs.length} need int16), ${(wgslBytes / 1024).toFixed(0)} KB`);
+  // ai: The web's tree (out/web/tree.tar): every variant whose every module has its WGSL (but the int16 forms, which
+  // ai: the host leaves out on a device without int16, as WebGPU is), as one tar of what their setups read there
+  // ai: (setup/<variant>.json, their nets' blobs, their modules' WGSL and the develop's), each file once: the variants
+  // ai: share most modules (the six 9.9 MB together, 1.6 MB gzipped, against 5.4 MB, 0.9 MB, for f32 alone), and the
+  // ai: host picks among them on the device as natively (receiver.cpp: variantsFor, variantsIn, the trial); the page's
+  // ai: one fetch (bindings/wasm/engine.cpp reads it in memory)
+  const wgslOk = new Set(wgslJobs.filter((j, k) => wgslDone[k].ok).map((j) => j.name));
+  const webVariants = [], webFiles = new Set();
+  for (const variant of Object.keys(listing.variants)) {
+    const index = JSON.parse(readFileSync(new URL(`setup/${variant}.json`, OUT), "utf8"));
+    const names = [...index.modules.filter((m) => !m.needs?.includes("int16")).map((m) => m.name), "ingest_develop"];
+    if (!names.every((n) => wgslOk.has(n))) continue;
+    webVariants.push(variant);
+    for (const f of [`setup/${variant}.json`, ...[...new Set(Object.values(index.nets))].map((h) => `blobs/${h}.bin`), ...names.map((n) => `wgsl/${n}.wgsl`)]) webFiles.add(f);
+  }
+  const webTrees = [];
+  if (webVariants.length) {
+    const tar = tarOf([...webFiles].sort().map((f) => [f, readFileSync(new URL(f, OUT))]));
+    put(new URL("web/tree.tar", OUT), tar);
+    webTrees.push(`tree (${webVariants.join(", ")}: ${webFiles.size} files, ${(tar.byteLength / 1024).toFixed(0)} KB)`);
+  }
+  console.log(`the web's tree: ${webTrees.join(", ") || "none"}`);
   for (const f of failed) console.log(`FAIL ${f.h}\n${f.message}\n`);
   const spvBytes = Object.values(compiled).reduce((a, c) => a + c.bytes, 0);
   console.log(`${modules.size} modules: ${Object.keys(compiled).length} compiled (${(spvBytes / 1024).toFixed(0)} KB of SPIR-V), ${failed.length} failed`);
@@ -426,17 +490,19 @@ async function main() {
     for (const f of [`slang/${h}.json`, `slang/${h}`, `spv/${h}.spv`]) kept.add(f);
   for (const { name } of engine) if (!MSL_ONLY.has(name)) kept.add(`spv/${name}.spv`);
   for (const j of mslJobs) for (const f of [`msl/${j.name}.metal`, `msl/${j.name}.json`]) kept.add(f);
-  const ours = { setup: /\.json$/, blobs: /^[0-9a-f]{16}\.bin$/, record: /(\.json|^blobs)$/, "record/blobs": /^[0-9a-f]{16}\.bin$/, wgsl: /\.wgsl$/, naga: /\.wgsl$/, glsl: /\.comp$/, slang: /^([0-9a-f]{16}|send_\w+)(\.json|\.slang)?$/, spv: /^([0-9a-f]{16}|send_\w+|ingest_\w+)(\.raw)?\.spv$/,
+  for (const j of wgslJobs) kept.add(`wgsl/${j.name}.wgsl`);
+  for (const t of webTrees) kept.add(`web/${t.split(" ")[0]}.tar`);
+  const ours = { setup: /\.json$/, blobs: /^[0-9a-f]{16}\.bin$/, record: /(\.json|^blobs)$/, "record/blobs": /^[0-9a-f]{16}\.bin$/, wgsl: /\.wgsl$/, web: /\.tar$/, naga: /\.wgsl$/, glsl: /\.comp$/, slang: /^([0-9a-f]{16}|send_\w+)(\.json|\.slang)?$/, spv: /^([0-9a-f]{16}|send_\w+|ingest_\w+)(\.raw)?\.spv$/,
     msl: /^([0-9a-f]{16}|send_\w+|ingest_\w+)\.(metal|json)$/ };
   let gone = 0;
-  // ai: wgsl/, naga/ and glsl/ an earlier run's alone (the sender's WGSL and every GLSL module went 2026-11-24, with
+  // ai: naga/ and glsl/ an earlier run's alone (the sender's WGSL and every GLSL module went 2026-11-24, with
   // ai: spv/'s .raw.spv copies), record/ too (the JS setup's recording, gone 2026-11-25), each let go once empty
   for (const [d, re] of Object.entries(ours)) for (const f of existsSync(new URL(`${d}/`, OUT)) ? readdirSync(new URL(`${d}/`, OUT)) : []) if ((re.test(f) && !kept.has(`${d}/${f}`)) || TMP_FILE.test(f)) { rmSync(new URL(`${d}/${f}`, OUT), { recursive: true, force: true }); gone++; }
-  for (const d of ["wgsl", "naga", "glsl", "record/blobs", "record"]) if (existsSync(new URL(`${d}/`, OUT)) && !readdirSync(new URL(`${d}/`, OUT)).length) rmSync(new URL(`${d}/`, OUT), { recursive: true });
+  for (const d of ["naga", "glsl", "record/blobs", "record"]) if (existsSync(new URL(`${d}/`, OUT)) && !readdirSync(new URL(`${d}/`, OUT)).length) rmSync(new URL(`${d}/`, OUT), { recursive: true });
   if (gone) console.log(`${gone} files of an earlier run let go`);
   console.log(`${Object.keys(compiled).length + engine.length - MSL_ONLY.size} SPIR-V modules by slangc ${SLANG}: ${Object.keys(compiled).length} the decoder's and the sender's, ${engine.length - MSL_ONLY.size} the engine's`);
   const nets = new Set(Object.values(listing.variants).flatMap((L) => L.nets));
-  put(new URL("gen.json", OUT), JSON.stringify({ sources: sourcesHash([listingText, sendText], nets, engine), writer: `slangc ${SLANG} (SPIR-V 1.3 and MSL, ${SLANG_OPT.join(" ")}) for every module, and the web encoder's WGSL (gpu/send_wgsl.mjs) from the same Slang`, variants: summary, modules: Object.keys(compiled), engine: engine.map((e) => e.name), failed: failed.map((f) => f.h) }, null, 1));
+  put(new URL("gen.json", OUT), JSON.stringify({ sources: sourcesHash([listingText, sendText], nets, engine), writer: `slangc ${SLANG} (SPIR-V 1.3 and MSL, ${SLANG_OPT.join(" ")}) for every module, WGSL for the decoder's but the int16 forms, and the web encoder's WGSL (gpu/send_wgsl.mjs) from the same Slang`, variants: summary, modules: Object.keys(compiled), engine: engine.map((e) => e.name), failed: failed.map((f) => f.h) }, null, 1));
   if (failed.length) process.exit(1);
 }
 

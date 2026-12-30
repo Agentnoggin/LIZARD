@@ -115,8 +115,13 @@ async function clip(path, frameOf, frames = FRAMES) {
 // until(stats): stop as soon as it says so, polled a second at a time, and never later than seconds. Chrome's resident
 // memory is sampled meanwhile: the renderer's peak (the page and every worker) and the whole tree's.
 // ai: Every stats row polled meanwhile comes back as the result's rows, [seconds since the start, row].
+// ai: GPU=1 runs Chrome on the machine's GPU (Vulkan, WebGPU on), the page's GPU acceleration on: the receiver must read
+// ai: on the WebGPU decoder; otherwise the GPU off and the page on the C pool. Headless Chrome offers no adapter, so a GPU
+// ai: run is a window on X: run it on an isolated display (DISPLAY=:97 with Xvfb), never the desktop's.
+// ai: GPU=1 the machine's GPU, WebGPU's high-performance adapter; GPU=igpu the low-power one (Chrome's adapter forced)
+const GPU = process.env.GPU === "1" || process.env.GPU === "igpu", GPU_FLAGS = GPU ? [...(process.env.GPU === "igpu" ? ["--use-webgpu-power-preference=force-low-power"] : []), "--ozone-platform=x11", "--window-size=1280,900", "--no-first-run", "--no-default-browser-check", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-vulkan=native", "--ignore-gpu-blocklist"] : ["--disable-gpu", "--enable-unsafe-swiftshader"];
 const chrome = (path, seconds, until = null, extra = "") => new Promise((done) => {
-  const p = spawn("google-chrome", ["--headless=new", "--no-sandbox", ...(process.env.CHROME_LOG ? ["--enable-logging=stderr", "--v=0"] : []), "--disable-gpu", "--enable-unsafe-swiftshader", "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", `--use-file-for-fake-video-capture=${path}`, `--user-data-dir=${dir}/profile`, `http://localhost:${PORT}/lizard-web/${process.env.APP ? "app/" : ""}recv.html?auto&seen${extra}${process.env.WORKERS ? "&workers=" + process.env.WORKERS : ""}${process.env.DELAY ? "&delay=" + process.env.DELAY : ""}${process.env.CROP ? "&crop=" + process.env.CROP : ""}${process.env.SRCCROP ? "&srccrop=" + process.env.SRCCROP : ""}${VERIFY ? "&verify" : ""}${process.env.DRAW ? "&draw=" + process.env.DRAW : ""}&res=${CW >= 3840 ? "3840x2160" : CW >= 2560 ? "2560x1440" : CW >= 1920 || CH >= 1920 ? "1920x1080" : "1280x720"}`], { stdio: process.env.CHROME_LOG ? ["ignore", "ignore", openSync(process.env.CHROME_LOG, "a")] : "ignore", detached: true });
+  const p = spawn("google-chrome", [...(GPU ? [] : ["--headless=new"]), "--no-sandbox", ...(process.env.CHROME_LOG ? ["--enable-logging=stderr", "--v=0"] : []), ...GPU_FLAGS, "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", `--use-file-for-fake-video-capture=${path}`, `--user-data-dir=${dir}/profile`, `http://localhost:${PORT}/lizard-web/${process.env.APP ? "app/" : ""}recv.html?auto&seen${extra}${process.env.WORKERS ? "&workers=" + process.env.WORKERS : ""}${process.env.DELAY ? "&delay=" + process.env.DELAY : ""}${process.env.CROP ? "&crop=" + process.env.CROP : ""}${process.env.SRCCROP ? "&srccrop=" + process.env.SRCCROP : ""}${VERIFY ? "&verify" : ""}${process.env.DRAW ? "&draw=" + process.env.DRAW : ""}&res=${CW >= 3840 ? "3840x2160" : CW >= 2560 ? "2560x1440" : CW >= 1920 || CH >= 1920 ? "1920x1080" : "1280x720"}`], { stdio: process.env.CHROME_LOG ? ["ignore", "ignore", openSync(process.env.CHROME_LOG, "a")] : "ignore", detached: true });
   browser = p;
   const mem = { renderer: 0, total: 0, pss: 0, pssAt: [] }, t0 = Date.now();
   // ai: the renderer's proportional set (Pss, /proc/<pid>/smaps_rollup: a page shared with another process counted in
@@ -149,9 +154,12 @@ const chrome = (path, seconds, until = null, extra = "") => new Promise((done) =
     busy = false;
   }, 1000);
 });
-// ai: The page's decoder, from its last stats row: the CPU pool.
+// ai: The page's decoder, from its last stats row: the WebGPU decoder or the CPU pool. Under GPU=1 any other than the
+// ai: WebGPU decoder fails the run.
 function decoderLine(s, indent = "") {
-  console.log(`${indent}decoder: the engine's CPU pool, ${s.workers ?? "?"} decoder${s.workers === 1 ? "" : "s"}, the store ${s.store ?? "?"}${s.storeWhy ? ` (${s.storeWhy})` : ""}`);
+  const gpu = s.decoder === "gpu";
+  console.log(`${indent}decoder: ${gpu ? "the WebGPU decoder" : `the engine's CPU pool, ${s.workers ?? "?"} decoder${s.workers === 1 ? "" : "s"}`}, the store ${s.store ?? "?"}${s.storeWhy ? ` (${s.storeWhy})` : ""}${s.gpuWhy ? `; the GPU decoder: ${s.gpuWhy}` : ""}${GPU && !gpu ? "  FAILED: not on the GPU" : ""}`);
+  if (GPU && !gpu) process.exitCode = 1;
 }
 // ai: How the frames reached the pool (vframes.mjs) and the page's ms a frame each way, from the run's last 5 s window:
 // ai: as VideoFrames (to a pool worker, which copies the crop to luma, its pixel format named) or by the canvas grab. A

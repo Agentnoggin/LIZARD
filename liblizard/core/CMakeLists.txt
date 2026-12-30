@@ -48,8 +48,15 @@ if(LIZ_SAN)
   add_link_options(-fsanitize=${LIZ_SAN})
 endif()
 
-if(LIZ_GPU)
-if(APPLE)
+if(LIZ_GPU OR (EMSCRIPTEN AND LIZ_WASM_THREADS))
+if(EMSCRIPTEN)
+# ai: The web's GPU decoder (2026-12-28): wg over the browser's WebGPU (wg/wg_webgpu.cpp, Emscripten's emdawnwebgpu
+# ai: port) and the decoder's host, in the threaded module alone (bindings/wasm/engine.cpp); no tools, painter or engines.
+add_library(wg STATIC wg/wg_webgpu.cpp)
+target_include_directories(wg PUBLIC wg)
+target_compile_options(wg PUBLIC --use-port=emdawnwebgpu)
+target_link_options(wg PUBLIC --use-port=emdawnwebgpu)
+elseif(APPLE)
 # ai: Metal on Apple's systems (2026-11-25, in place of Vulkan through MoltenVK): wg_metal.mm under ARC, the system's
 # ai: frameworks; the kernels gen's MSL (liblizard/out/msl), compiled by the system at run time
 add_library(wg STATIC wg/wg_metal.mm)
@@ -77,6 +84,9 @@ target_include_directories(dec PUBLIC dec ingest PRIVATE ${CMAKE_CURRENT_SOURCE_
 target_include_directories(dec SYSTEM PUBLIC ${TP})
 # ai: the codec for its ring table: a setup is held to the rings the C reads (dec/front.cpp create)
 target_link_libraries(dec PUBLIC wg lizard_codec)
+endif()
+
+if(LIZ_GPU)
 
 # ai: the tree the host makes, with no device: the recipes gen compiles (gen.mjs runs it), the decoder's and the
 # ai: sender's (lizard_tx's plan and tables), a made tree for the lab
@@ -163,12 +173,12 @@ endif()
 # ai: can move its captures; phase_lock_check replays a trace of its calls
 add_library(lizard_phase STATIC rx/phase_lock.cpp)
 target_include_directories(lizard_phase PUBLIC rx)
-if(NOT EMSCRIPTEN)
 # ai: the threads' priority (sys/priority.h): the sender's, the camera's and the decoder's threads raise their own;
 # ai: libdbus-1 (rtkit on Linux) loaded at run time
 add_library(lizard_sys STATIC sys/priority.cpp)
 target_include_directories(lizard_sys PUBLIC sys)
 target_link_libraries(lizard_sys PUBLIC ${CMAKE_DL_LIBS})
+if(NOT EMSCRIPTEN)
 
 add_executable(phase_lock_check tools/phase_lock_check.cpp)
 target_link_libraries(phase_lock_check PRIVATE lizard_phase)
@@ -231,20 +241,26 @@ add_executable(zstd_check tools/zstd_check.cpp)
 target_include_directories(zstd_check SYSTEM PRIVATE ${TP} ${LZ}/vendor/zstd)
 target_link_libraries(zstd_check PRIVATE lizard_tx lizard_replay)
 
+endif()
 # ai: Save replays (rx/replay.h, 2026-10-03): the newest frames a receiver decodes, kept as a run's folder; its own
 # ai: target, which the app's libliz.so links beside lizard_rx. With it a replay as one file (rx/lizfile.h, .lizard,
 # ai: 2026-10-28), its frames through zstd (lizard_xfer_core's)
+# ai: The receiver (rx/receiver.h): a decoder (the GPU's, or the C on the CPU), the camera ingest and the transfer
+# ai: behind one object, for the app; the PC link's end beside it (rx/stream.cpp, the session's) natively. The web's
+# ai: threaded module carries the receiver stepped (bindings/wasm/engine.cpp) and Save replays' writer with it.
+if(LIZ_GPU OR (EMSCRIPTEN AND LIZ_WASM_THREADS))
 add_library(lizard_replay STATIC rx/replay.cpp rx/lizfile.cpp)
 target_include_directories(lizard_replay PUBLIC rx PRIVATE ${CODEC} ${LZ}/vendor/zstd)
 target_include_directories(lizard_replay SYSTEM PRIVATE ${TP})
 target_link_libraries(lizard_replay PUBLIC lizard_codec lizard_xfer_core)
-
-# ai: the receiver (rx/receiver.h): a decoder (the GPU's, or the C on the CPU), the camera ingest and the transfer
-# ai: behind one object, for the app
-add_library(lizard_rx STATIC rx/receiver.cpp rx/stream.cpp)
+if(EMSCRIPTEN)
+  add_library(lizard_rx STATIC rx/receiver.cpp)
+else()
+  add_library(lizard_rx STATIC rx/receiver.cpp rx/stream.cpp)
+endif()
+target_link_libraries(lizard_rx PUBLIC dec lizard_xfer lizard_cpu lizard_replay lizard_sys)
 target_include_directories(lizard_rx PUBLIC rx)
 target_include_directories(lizard_rx SYSTEM PRIVATE ${TP})
-target_link_libraries(lizard_rx PUBLIC dec lizard_xfer lizard_cpu lizard_replay lizard_sys)
 endif()
 
 # ai: The receive session (rx/session.h, 2026-10-31: the desktop's RxSession and cameras moved into the engine; Android's

@@ -41,7 +41,8 @@ endif()
 # ai: over one SharedArrayBuffer heap, so a page that loads it is cross-origin isolated), WasmFS with its OPFS backend,
 # ai: and beside the plain module's exports the web receiver's engine (bindings/wasm/engine.cpp: core/cpu/pool.h's
 # ai: decoders and core/rx/xfer_rx.h's transfer on threads, the store on OPFS) and the transfer's sending end making
-# ai: its source blocks on threads (core/tx/xfer_tx.cpp). SIMD and wasm exceptions as the plain module's.
+# ai: its source blocks on threads (core/tx/xfer_tx.cpp), and the engine's GPU decoder (core/rx/receiver.h's, stepped, over
+# ai: the browser's WebGPU, core/wg/wg_webgpu.cpp). SIMD and wasm exceptions as the plain module's.
 option(LIZ_WASM_MVP "the wasm build as WebAssembly 1.0 (MVP): no SIMD, JS exceptions" OFF)
 option(LIZ_WASM_THREADS "the web's threaded wasm module (lizard-mt.mjs): pthreads, WasmFS on OPFS, the receiver's engine" OFF)
 option(LIZ_VERIFY_POINTS "the border finder's point scans checked against the plain scan (a lab build)" OFF)
@@ -117,12 +118,13 @@ if(EMSCRIPTEN)
     # ai: the web receiver's engine (bindings/wasm/engine.cpp), its decoders and its transfer on threads; the web sender's
     # ai: transfer over a picked file read where it lies (bindings/wasm/send.cpp)
     target_sources(lizard PRIVATE bindings/wasm/engine.cpp bindings/wasm/send.cpp)
-    target_link_libraries(lizard PRIVATE lizard_cpu lizard_xfer)
+    target_link_libraries(lizard PRIVATE lizard_cpu lizard_xfer lizard_rx)
     list(APPEND LIZ_WASM_EXPORTS _lizw_opfs _lizw_rx_new _lizw_rx_free _lizw_rx_offer _lizw_rx_room _lizw_rx_luma _lizw_luma_of_rgba
          _lizw_rx_results _lizw_rx_res _lizw_rx_size _lizw_rx_ceiling _lizw_rx_lost _lizw_rx_tick _lizw_rx_progress _lizw_rx_data
          _lizw_rx_release _lizw_rx_forget _lizw_rx_clear _lizw_rx_pause _lizw_file_away _lizw_unpack
          _lizw_prepare _lizw_prep_slot _lizw_prep_state _lizw_prep_why _lizw_prep_tx _lizw_prep_sent _lizw_prep_name _lizw_prep_compression
-         _lizw_prep_cancel _lizw_prep_free)
+         _lizw_prep_cancel _lizw_prep_free
+         _lizw_gpu_open _lizw_gpu_device _lizw_gpu_why _lizw_gpu_errors _lizw_gpu_tree _lizw_rx_gpu _lizw_rx_gpu_free _lizw_rx_step _lizw_rx_gpu_state _lizw_rx_gpu_why)
   endif()
   string(REPLACE ";" "," LIZ_WASM_EXPORTS "${LIZ_WASM_EXPORTS}")
   set_target_properties(lizard PROPERTIES SUFFIX ".mjs" RUNTIME_OUTPUT_DIRECTORY ${LIZ_WASM_DIST})

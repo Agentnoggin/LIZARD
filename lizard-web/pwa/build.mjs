@@ -28,8 +28,10 @@ const HERE = dirname(fileURLToPath(import.meta.url)), WEB = resolve(HERE, ".."),
 const OUT = resolve(WEB, process.argv[2] ?? "app");
 const PAGES = ["lizard-web/index.html", "lizard-web/send.html", "lizard-web/recv.html"];
 // ai: what ships: the pages' own kinds of file and the codec's wasm (.safetensors: the LDPC stop nets of the archived
-// ai: WebGPU decoder, which no page names today)
-const SHIP = new Set([".html", ".css", ".mjs", ".js", ".svg", ".wasm", ".safetensors", ".json", ".woff2"]);
+// ai: WebGPU decoder, which no page names today); .tar the GPU decoder's tree (liblizard/out/web/tree.tar, gen's,
+// ai: fetched by the engine worker): shipped where gen has run, never required (without it the receiver's GPU
+// ai: acceleration says "no GPU tree" and the C decodes)
+const SHIP = new Set([".html", ".css", ".mjs", ".js", ".svg", ".wasm", ".safetensors", ".json", ".woff2", ".tar"]);
 const SCAN = new Set([".html", ".css", ".mjs", ".js", ".svg"]);
 // ai: emscripten's output (-O3): no comments, and its own string literals are the bare names it loads (lizard.wasm,
 // ai: lizard-media.wasm, lizard-mt.wasm)

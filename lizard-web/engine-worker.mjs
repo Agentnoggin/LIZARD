@@ -9,11 +9,16 @@
 // ai: into the received files by the C (lizard-files/<id>/data and meta.json, a packed one unpacked: core/tx/pack.h).
 // ai: The page keeps its frames' path (a VideoFrame transferred here, its crop copied into the shared heap by copyTo,
 // ai: vframes.mjs lumaOf), its tracker and its stats row; this worker answers each frame.
+// ai: The GPU decoder (2026-12-28; config's gpu, then { type: "gpu", on }): the device asked for, the tree fetched (gen's
+// ai: out/web/tree.tar, every variant's, the engine picking the device's best as the apps do), the engine's GPU receiver made and turned on this
+// ai: thread's event loop (engine.cpp lizw_rx_step: its trial, then its batches) as long as it lives; the C decodes
+// ai: until its trial passes and again where it fails. { type: "decoder", decoder: "cpu" | "gpu", why } on each change.
 // ai:   page to engine: { type: "config", store, workers, ceiling } (once); { type: "frame", tag, frame, x, y, w, h, axis,
 // ai:     verify } (a VideoFrame and its crop in display pixels), { type: "frame", tag, rgba | luma, w, h, axis, verify }
 // ai:     (a canvas grab's RGBA, a file's luma; transferred); { type: "lost", repeatShare } (a frame lost to busy
 // ai:     decoders); { type: "tick", busySkips } (a second); { type: "release" } (the camera stopped for a file in:
-// ai:     the finished transfers' TOIs let go, the same file at a later Start received again)
+// ai:     the finished transfers' TOIs let go, the same file at a later Start received again); { type: "gpu", on } (GPU
+// ai:     acceleration switched)
 // ai:   engine to page: { type: "ready", size, ceiling, store, storeWhy, frames }; { type: "result", tag, found, seen,
 // ai:     bad, test, judged, fresh, ms, quad, fmt, blocks, size, heap, levels, probe, vf } a frame decoded; { type: "busy",
 // ai:     tag } a frame no decoder took (lost) or { type: "busy", tag, noFrames } one whose VideoFrame could not be read;
@@ -23,7 +28,7 @@
 import createModule from "../liblizard/bindings/wasm/dist/lizard-mt.mjs";
 import { lumaOf, cornerProbe, greyLevels } from "./vframes.mjs";
 
-let M = null, rx = 0, RES = 0, resBuf = 0, store = "", storeWhy = "", seq = 0, levelTick = 0, lastXfer = 0, chain = Promise.resolve();
+let M = null, rx = 0, RES = 0, gpuWant = false, gpuState = 0, turnAt = 0, resBuf = 0, store = "", storeWhy = "", seq = 0, levelTick = 0, lastXfer = 0, chain = Promise.resolve();
 const frames = new Map(), filed = new Set(), LIB = "/opfs/lizard-files";
 // ai: the heap's views made again where another thread grew it (a shared memory's buffer keeps the length it had when
 // ai: its views were made)
@@ -46,6 +51,8 @@ async function config(c) {
   rx = withStr([store], (p) => M._lizw_rx_new(p, c.workers ?? 0, c.ceiling ?? 0));
   if (!rx) throw new Error("the receiver's engine was not made");
   globalThis.lizwWake = drain;
+  gpuWant = !!c.gpu;
+  if (gpuWant) startGpu();
   postMessage({ type: "ready", size: M._lizw_rx_size(rx), ceiling: M._lizw_rx_ceiling(rx), store: store ? "opfs" : "memory", storeWhy, frames: typeof VideoFrame === "function" });
 }
 
@@ -72,8 +79,69 @@ async function frame(m) {
   const levels = (levelTick++ & 31) === 0 ? greyLevels(buf, off, stride, w, h) : null;
   const probe = m.verify ? cornerProbe(buf, off, stride, w, h) : null;
   const [ax, ay] = m.axis ?? [NaN, NaN];
-  if (!M._lizw_rx_offer(rx, buf.byteOffset + off, stride, 0, 0, w, h, id, ax, ay)) return postMessage({ type: "busy", tag: m.tag });
   frames.set(id, { tag: m.tag, levels, probe, vf });
+  if (!M._lizw_rx_offer(rx, buf.byteOffset + off, stride, 0, 0, w, h, id, ax, ay)) { frames.delete(id); return postMessage({ type: "busy", tag: m.tag }); }
+  if (gpuState > 0) turn(0);   // ai: a frame staged: the GPU's next turn at once
+}
+
+// ai: The GPU decoder: the device (once a page), the tree (once), the receiver, then its turns
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function startGpu() {
+  try {
+    if (!navigator.gpu) throw new Error("no WebGPU in this browser");
+    if (M._lizw_gpu_device() === 0) M._lizw_gpu_open();
+    while (M._lizw_gpu_device() === 1) await sleep(5);
+    if (M._lizw_gpu_device() !== 2) throw new Error(M.UTF8ToString(M._lizw_gpu_why()));
+    if (!startGpu.tree) {
+      const res = await fetch(new URL("../liblizard/out/web/tree.tar", import.meta.url));
+      if (!res.ok) throw new Error(`no GPU tree (${res.status})`);
+      const t = new Uint8Array(await res.arrayBuffer()), p = M._malloc(t.length);
+      heap().set(t, p);
+      const bad = M._lizw_gpu_tree(p, t.length);
+      M._free(p);
+      if (bad) throw new Error(M.UTF8ToString(M._lizw_gpu_why()));
+      startGpu.tree = true;
+    }
+    if (!gpuWant) return;
+    if (M._lizw_rx_gpu(rx)) throw new Error(M.UTF8ToString(M._lizw_rx_gpu_why(rx)));
+    turn(0);
+  } catch (e) {
+    postMessage({ type: "decoder", decoder: "cpu", why: String(e?.message ?? e) });
+  }
+}
+// ai: the GPU's next turn in ms (under a millisecond: a message to this thread, which setTimeout would hold to 4 ms
+// ai: once nested); a turn asked for sooner than one already set replaces it
+// ai: the device's every answer (engine.cpp lizw_gpu_open, wg webgpuOnAnswer) asks for the next turn at once: a turn
+// ai: waiting on the GPU sleeps until then (its timer only a bound), so this thread is free for the frames between
+globalThis.lizwGpuWake = () => { if (rx && gpuWant) turn(0); };
+const nudge = new MessageChannel();
+nudge.port1.onmessage = () => { turnAt = 0; step(); };
+let timer = 0;
+function turn(ms) {
+  const at = performance.now() + ms;
+  if (turnAt && turnAt <= at) return;
+  clearTimeout(timer);
+  turnAt = at;
+  if (ms < 1) nudge.port2.postMessage(0);
+  else timer = setTimeout(() => { turnAt = 0; step(); }, ms);
+}
+function step() {
+  if (!rx || !gpuWant) return;
+  const ms = M._lizw_rx_step(rx), state = M._lizw_rx_gpu_state(rx);
+  if (state !== gpuState) {
+    gpuState = state;
+    if (state === 2) postMessage({ type: "decoder", decoder: "gpu" });
+    if (state < 0) postMessage({ type: "decoder", decoder: "cpu", why: M.UTF8ToString(M._lizw_rx_gpu_why(rx)) });
+  }
+  if (ms >= 0) turn(ms);
+}
+function gpuSwitch(on) {
+  if (on === gpuWant) return;
+  gpuWant = on;
+  if (on) return startGpu();
+  M._lizw_rx_gpu_free(rx);
+  clearTimeout(timer); turnAt = 0; gpuState = 0;
+  postMessage({ type: "decoder", decoder: "cpu" });
 }
 
 // ai: The decoders' answers, as the module wakes this thread (engine.cpp lizwWake): one result a frame; the transfer's
@@ -88,9 +156,13 @@ function drain() {
       const r = F.subarray((resBuf >> 3) + i * RES, (resBuf >> 3) + (i + 1) * RES), id = r[0], f = frames.get(id);
       frames.delete(id);
       if (!f) continue;
-      const out = { type: "result", tag: f.tag, ms: r[1], found: r[2], quad: r[2] ? Array.from(r.subarray(13, 21)) : null, seen: r[22], bad: r[23], judged: r[24], fresh: r[25], test: r[26], blocks: r[27], size, heap: M.HEAPU8.length };
-      // ai: the word the frame read (src/fmt.h): its version, counts and the sender's clock, and the ring it was read in
-      if (r[5]) out.fmt = { version: r[6], count: [r[7], r[8], r[9], r[10]], fps: r[11], delay: r[12], ring: r[3] };
+      // ai: engine.cpp's summary: 0 tag, 1 ms, 2 found, 3 ring, 4 n, 5 word, 6 version, 7 to 12 the six tiers' counts,
+      // ai: 13 fps, 14 delay, 15 to 22 the quad, 23 the pilots, 24 seen, 25 bad, 26 judged, 27 fresh, 28 test, 29 blocks,
+      // ai: 30 dropped (the GPU's: let go undecoded, a lost frame), 31 the GPU's
+      if (r[30]) { postMessage({ type: "busy", tag: f.tag }); continue; }
+      const out = { type: "result", tag: f.tag, ms: r[1], found: r[2], quad: r[2] ? Array.from(r.subarray(15, 23)) : null, seen: r[24], bad: r[25], judged: r[26], fresh: r[27], test: r[28], blocks: r[29], gpu: !!r[31], size, heap: M.HEAPU8.length };
+      // ai: the word the frame read (src/fmt.h): its version, the six tiers' counts and the sender's clock, and the ring it was read in
+      if (r[5]) out.fmt = { version: r[6], count: Array.from(r.subarray(7, 13)), fps: r[13], delay: r[14], ring: r[3] };
       if (f.levels) out.levels = f.levels;
       if (f.probe) out.probe = f.probe;
       if (f.vf) out.vf = f.vf;
@@ -151,6 +223,7 @@ onmessage = ({ data: m }) => {
   // ai: what does not wait on a frame's copy: the pool's policy and the transfer's own calls
   if (rx && m.type === "lost") return M._lizw_rx_lost(rx, m.repeatShare);
   if (rx && m.type === "tick") return M._lizw_rx_tick(rx, m.busySkips);
+  if (rx && m.type === "gpu") return gpuSwitch(!!m.on);
   if (rx && m.type === "release") { M._lizw_rx_release(rx); return xfer(true); }
   chain = chain.then(() => handle(m)).catch((e) => { m.frame?.close(); postMessage({ type: "error", tag: m.tag, message: String(e?.message ?? e) }); });
 };

@@ -141,7 +141,11 @@ SharedArrayBuffer heap, so a page that loads it is cross-origin isolated; one wo
 and every other as the C starts a thread), WasmFS with its OPFS backend, and beside the
 codec's exports the web receiver's engine (`bindings/wasm/engine.cpp`: `core/cpu/pool.h`'s decode threads into
 `core/rx/xfer_rx.h`'s transfer, its store on OPFS) and the web sender's transfer over a picked file read where it lies
-(`bindings/wasm/send.cpp`: `liz_tx_new_read`, the pack and the spill on OPFS). Both are the web app's, not part of the
+(`bindings/wasm/send.cpp`: `liz_tx_new_read`, the pack and the spill on OPFS), and the GPU decoder over the browser's
+WebGPU in the same engine (`core/rx/receiver.h`'s GPU receiver, stepped, over `core/wg/wg_webgpu.cpp`, Emscripten's
+emdawnwebgpu port; the page asks for the device, hands over the tree as one tar, `out/web/tree.tar` from `gen/gen.mjs`
+(every variant's, the engine taking the device's best as the native receivers do), and turns the receiver from its event loop, each of the device's answers waking it, nothing in it
+blocking; the decode threads read until its forms' trial passes and again where the device fails). They are the web app's, not part of the
 package below. Every build of the codec's module also carries the GPU sender's tables for its codec
 (`bindings/wasm/tables.cpp` over `core/tx/send_tables.cpp`, the native painter's), which the web's WebGPU encoder
 paints from.

@@ -77,7 +77,8 @@ groupshared uint JD[4];
 groupshared float4 st[int(2u * STATIONS)];
 groupshared float4 line[4];
 groupshared uint kept[4];
-groupshared uint rjob[2];
+groupshared uint rjob0;
+groupshared uint rjob1;
 groupshared float4 RA[2];
 groupshared float4 RB[2];
 groupshared float4 RC[2];
@@ -314,8 +315,8 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
     }
     go = (frames[f].valid == 1u && !four && !dup && (nq == 3.0 || nq == 2.0)) ? 1u : 0u;
     for (uint q = 0u; q < 4u; q++) { ri[q].store(0u); }
-    rjob[0] = 4u;
-    rjob[1] = 4u;
+    rjob0 = 4u;
+    rjob1 = 4u;
     RT[0] = float4(-2.0);
     RT[1] = float4(-2.0);
   }
@@ -467,14 +468,14 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
         uint jb0 = (kept[0] > 0u) ? 0u : 1u;
         float2 Pn = (jb0 == 0u) ? Pb : Pa;
         float2 Pk = (jb0 == 0u) ? Pa : Pb;
-        rjob[0] = jb0;
+        rjob0 = jb0;
         float3 V = vanish(line[jb0], float4(Po, normalize(Pn - Po)));
         RB[0] = float4(V.xy, V.z, distance(Pk, Po) / (S - 2.0 * c));
       }
     } else if (k == 2u) {
       if (kept[0] > 0u && kept[1] > 0u) {
-        rjob[0] = 0u;
-        rjob[1] = 1u;
+        rjob0 = 0u;
+        rjob1 = 1u;
         float3 V = vanish(line[0], line[1]);
         float w = distance(JA[0].xy, JA[1].xy) / (S - 2.0 * JC[0].w);
         RB[0] = float4(V.xy, V.z, w);
@@ -484,7 +485,7 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
     // each ruler half's line: Ra the mark's centre on the line, d toward the far corner, ni inward; D the vanishing
     // point's distance along d (0 where none)
     for (uint h = 0u; h < 2u; h++) {
-      uint jj = rjob[h];
+      uint jj = (h == 0u ? rjob0 : rjob1);
       if (jj == 4u) { continue; }
       float4 ln = line[jj];
       float2 P0 = JA[jj].xy;
@@ -503,8 +504,8 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
       RC[h] = float4(c, S, max(1.0, tmax / float(RULER_NP)), 0.0);
     }
   }
-  UNIFORM_LOAD(uint rj0, rjob[0])
-  UNIFORM_LOAD(uint rj1, rjob[1])
+  UNIFORM_LOAD(uint rj0, rjob0)
+  UNIFORM_LOAD(uint rj1, rjob1)
   if (rj0 != 4u || rj1 != 4u) {
     uint h = side;
     bool on = (h == 0u) ? rj0 != 4u : rj1 != 4u;
@@ -686,7 +687,7 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
   }
   {
     uint hh = li / STATIONS;
-    uint jj = rjob[hh];
+    uint jj = (hh == 0u ? rjob0 : rjob1);
     float4 rt = RT[hh];
     bool none = true;
     if (jj != 4u && rt.x > 0.0) {

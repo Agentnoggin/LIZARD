@@ -19,6 +19,25 @@ struct RawFrame;   // ai: ingest/develop.h
 class Replay;   // ai: replay.h
 class XferRx;   // ai: xfer_rx.h
 
+// ai: A frame as a decoder finished it, for a caller that shows each (ReceiverConfig::onFrame: the web page's tracker
+// ai: and stats row): its finder, its word, its pilots and the transfer's verdict on its blocks; or dropped, every other
+// ai: field empty (no room staged, no decoder yet, a plan or a recover let it go). Each frame pushed is answered once
+// ai: (each crop of it at 2:1).
+struct FrameReport {
+  uint64_t tag = 0;
+  bool dropped = false;
+  double ms = 0;                   // ai: the decode's ms: the C's wall time, or the frame's share of its batch's GPU time (0 untimed)
+  bool found = false;
+  int ring = -1, n = 0;            // ai: the ring, and the picture the frame was finished at (0: not finished)
+  bool hasWord = false;
+  int version = 0, count[6] = {0, 0, 0, 0, 0, 0}, fps = 0, delay = 0;   // ai: the frame's own word (src/fmt.h's tiers' order)
+  float quad[8] = {};              // ai: the symbol's corners in the crop, TL TR BR BL
+  int pilotSubch = 0;              // ai: the pilots' sub-channels read (0 none)
+  int seen = 0, bad = 0, judged = 0, fresh = 0;   // ai: the transfer's verdict (xfer_rx.h FrameVerdict)
+  bool test = false;
+  int blocks = 0;                  // ai: the blocks the decoder verified
+};
+
 struct ReceiverConfig {
   // ai: the generated tree (liblizard/out's setup, blobs, spv, or an install's share/lizard, which may hold some of the
   // ai: decoder variants), read-only
@@ -27,8 +46,8 @@ struct ReceiverConfig {
   std::string storeDir;    // ai: the transfer's source blocks and the received file
   // ai: auto: the GPU decoder's best variant where the device runs one and is no software device (Vulkan's CPU type:
   // ai: lavapipe, SwiftShader; 2026-10-25), else the C on the CPU, why in its stats' gpuWhy; gpu: the GPU decoder on
-  // ai: any device, a software one too, else an error; cpu: the C; pc: none here, the frames served to a PC that
-  // ai: decodes them (stream.h, 2026-10-27)
+  // ai: any device, a software one too, else an error; cpu: the C. (pc, the frames served to a PC that decodes them, is
+  // ai: no receiver's here: the session makes the PC link's, stream.h makeStreamReceiver, 2026-10-27)
   std::string decoder = "auto";
   int cpuThreads = 0;             // ai: the CPU decoder's workers: 0 the pool's own rule (cpu/pool.h), else that many
   std::string precision = "auto"; // ai: auto (the best the device runs of the variants the assets hold), int8, f16, f32
@@ -45,6 +64,17 @@ struct ReceiverConfig {
   // ai: 60; off, the classical decode a standard would state: the GPU's every block to the cap 30, the C's the stall rule
   // ai: at 30 (src/lizard_phy.h lizard_t classic). A decoder's choice, nothing the format states.
   bool smart = true;
+  // ai: Stepped (2026-12-28, the web's): no thread of the receiver's own; the thread that made it pushes and turns it
+  // ai: (Receiver::step), the one whose event loop a browser's WebGPU answers on. The GPU decoder's start then begins
+  // ai: the forms' trial and returns; step moves it on, frames pushed meanwhile dropped, until the decoder is made
+  // ai: (decoding()) or refused (failure()).
+  bool stepped = false;
+  // ai: each frame as it is finished (on the decoder's thread, or the stepping one), after its blocks went to the
+  // ai: transfer, or as it is dropped (on the pushing thread or the decoder's)
+  std::function<void(const FrameReport&)> onFrame;
+  // ai: the generated tree read through this where set (a path under it to its bytes, throwing where it has none: the
+  // ai: web's tree, a tar in memory), else from `assets`
+  std::function<std::vector<uint8_t>(const std::string&)> readAssets;
   std::function<void(const std::string&)> log;
 };
 
@@ -77,6 +107,8 @@ class Receiver {
   // ai: feeding the transfer until it is let go: the transfer takes one frame at a time from either (xfer_rx.h). The
   // ai: transfer keeps the log it was made with (the first receiver's config's), which must outlive the new receiver.
   static std::unique_ptr<Receiver> create(const ReceiverConfig& c, std::function<void(uint64_t tag)> release, Receiver& from);
+  // ai: one that feeds `transfer` (the web engine's, which its C decoders feed too)
+  static std::unique_ptr<Receiver> create(const ReceiverConfig& c, std::function<void(uint64_t tag)> release, std::shared_ptr<XferRx> transfer);
   virtual ~Receiver() = default;
   // ai: Never blocks on the device: a frame that cannot be taken is released at once (dropped, counted). With
   // ai: waitForRoom on, it waits instead until a decoder can take it.
@@ -144,6 +176,13 @@ class Receiver {
   // ai: batch (FrontHalf::run's keep), the C's copied as a worker takes them; 2:1's halves are a frame each. The caller
   // ai: ends the run (Replay::finish).
   virtual void record(std::shared_ptr<Replay>) {}
+  // ai: A stepped receiver's turn (ReceiverConfig::stepped): what it can do without waiting, then the ms until it wants
+  // ai: another turn (0: at once; a push may turn it sooner). -1 where the receiver runs on threads of its own.
+  virtual double step() { return -1; }
+  // ai: whether its decoder is made (a stepped GPU decoder's trial passed), and why not where it was refused ("" while
+  // ai: it is being made)
+  virtual bool decoding() const { return true; }
+  virtual std::string failure() const { return ""; }
   // ai: The transfer's bounds (xfer_rx.h allow: Largest file and its room, 2026-11-15; a transfer refused for them
   // ai: taken afresh at its next header); nothing where the receiver has no transfer (the PC link's)
   void allow(uint64_t limit, double room);

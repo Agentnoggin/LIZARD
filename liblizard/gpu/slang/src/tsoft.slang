@@ -20,7 +20,7 @@ static const int PAIRS = 5;
 [[vk::binding(2, 0)]] StructuredBuffer<uint> LISTS;
 [[vk::binding(3, 0)]] RWStructuredBuffer<uint> L;
 [[vk::binding(4, 0)]] RWStructuredBuffer<float4> EP;
-[[vk::binding(5, 0)]] RWStructuredBuffer<uint> COUNTS;
+[[vk::binding(5, 0)]] RWStructuredBuffer<Atomic<uint>> COUNTS;
 [[vk::binding(6, 0)]] StructuredBuffer<float> PILOT;
 [[vk::binding(7, 0)]] StructuredBuffer<uint> TAB;
 struct ParamsUBlock { uint s; uint uvOff; uint sStride; uint lStride; uint subchMax; uint blocksMax; uint B; uint ucOff; uint n; };
@@ -85,5 +85,5 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
       L[lBase + 32u * uint(k)] = (uint(r0.x) & 0xffu) | ((uint(r0.y) & 0xffu) << 8u) | ((uint(r1.x) & 0xffu) << 16u) | ((uint(r1.y) & 0xffu) << 24u);
     }
   }
-  if (t == 0u) { InterlockedAdd(COUNTS[f * 8u + 6u], 8u); }
+  if (t == 0u) { COUNTS[f * 8u + 6u].add(8u); }
 }

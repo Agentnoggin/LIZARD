@@ -38,9 +38,11 @@ std::vector<std::string> variantsFor(const wg::Device& d) {
 // ai: A variant's index: setup/<variant>.json.
 std::string setupName(const std::string& variant) { return "setup/" + variant + ".json"; }
 
-std::vector<std::string> variantsIn(const std::string& root, const std::vector<std::string>& variants) {
+std::vector<std::string> variantsIn(const ReadFile& read, const std::vector<std::string>& variants) {
   std::vector<std::string> out;
-  for (const auto& v : variants) if (std::ifstream(std::filesystem::u8path(root + "/" + setupName(v)))) out.push_back(v);
+  for (const auto& v : variants) {
+    try { read(setupName(v)); out.push_back(v); } catch (const std::exception&) {}
+  }
   return out;
 }
 

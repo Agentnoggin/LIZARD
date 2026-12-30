@@ -22,7 +22,7 @@
 [[vk::binding(0, 0)]] StructuredBuffer<PLANE_T> xpl;
 [[vk::binding(1, 0)]] StructuredBuffer<Frame> frames;
 [[vk::binding(2, 0)]] RWStructuredBuffer<float4> raw;
-[[vk::binding(3, 0)]] RWStructuredBuffer<uint> counts;
+[[vk::binding(3, 0)]] RWStructuredBuffer<Atomic<uint>> counts;
 struct BankBlock { uint level; uint stride; uint rows; uint slots; uint slotBase; uint tilesX; };
 [[vk::binding(4, 0)]] ConstantBuffer<BankBlock> P;
 static const int HALO = BANK_HALO;
@@ -548,9 +548,9 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
       uint ty = wg.y * uint(NET_TY) + t / uint(NET_TX);
       uint n = nfound[t].load();
       uint kept = min(n, LOCAL);
-      if (j == 0u && n > 0u) { InterlockedAdd(counts[f * 16u + 1u], n); }
+      if (j == 0u && n > 0u) { counts[f * 16u + 1u].add(n); }
       // Peaks past LOCAL were never stored, so which LOCAL a full tile keeps is the lanes' order; count them.
-      if (j == 0u && n > LOCAL) { InterlockedAdd(counts[f * 16u + OVERFLOW], n - LOCAL); }
+      if (j == 0u && n > LOCAL) { counts[f * 16u + OVERFLOW].add(n - LOCAL); }
       if (j < kept && tx < P.tilesX) {
         float4 e = PEAK_GET(t * LOCAL + j);
         uint rank = 0u;

@@ -200,139 +200,224 @@ TrialFrames paintTrial(const json& pictures, double noise) {
 
 // ai: ---- a run ----
 
-TrialRun trialRun(FrontHalf& fh, const TrialFrames& t) {
-  TrialRun r;
-  const double t0 = nowMs();
-  fh.trialling = true;
-  struct Off { FrontHalf& fh; ~Off() { fh.trialling = false; } } off{fh};
-  const size_t n = t.frames.size();
-  const size_t per = (size_t)std::max(1, std::min({fh.size(), TRIAL_BATCH, (int)n}));
-  long its = 0, itsN = 0;
-  for (size_t k = 0; k < n; k += per) {
+TrialBatches::TrialBatches(FrontHalf& fh, const TrialFrames& t) : fh_(fh), t_(t) {
+  t0_ = nowMs();
+  fh_.trialling = true;
+  per_ = (size_t)std::max(1, std::min({fh_.size(), TRIAL_BATCH, (int)t_.frames.size()}));
+}
+
+TrialBatches::~TrialBatches() { fh_.trialling = false; }
+
+bool TrialBatches::step() {
+  const size_t n = t_.frames.size();
+  for (;;) {
+    if (f_) {
+      if (!fh_.ready(*f_)) return false;
+      BatchOut out = fh_.finish(std::move(f_));
+      for (size_t j = 0; j < count_; j++) {
+        const uint32_t i = (uint32_t)(at_ + j);
+        const auto& fr = t_.frames[i];
+        const auto& fo = out.frames[j];
+        std::vector<char> seen(fr.blocks.size(), 0);
+        int wrong = 0;
+        for (const auto& rec : fo.records) {
+          const uint32_t b = rec.id & 0xff;
+          if ((rec.id & ~0xffu) != (ID_TAG | i << 8) || b >= fr.blocks.size() || memcmp(rec.payload.data(), fr.blocks[b].data(), XFER_BLOCK) != 0) { wrong++; continue; }
+          if (!seen[b]) { seen[b] = 1; r.verified++; its_ += rec.its; itsN_++; }
+        }
+        const int missing = (int)std::count(seen.begin(), seen.end(), 0);
+        r.painted += (int)fr.blocks.size();
+        r.wrong += wrong;
+        if ((missing || wrong) && r.why.empty()) {
+          char m[240];
+          snprintf(m, sizeof m, "LIZARD-%d, %d sub-channels: %d of %zu blocks missing, %d verified wrong (found %d, version %d)", fr.ring, fr.subch, missing, fr.blocks.size(), wrong, (int)fo.finder.found, fo.version);
+          r.why = m;
+        }
+      }
+    }
+    if (next_ >= n) {
+      r.ok = r.verified == r.painted && r.wrong == 0;
+      r.its = itsN_ ? (double)its_ / itsN_ : 0;
+      r.ms = nowMs() - t0_;
+      return true;
+    }
     std::vector<Slot*> slots;
-    for (size_t i = k; i < std::min(n, k + per); i++) {
-      const auto& fr = t.frames[i];
-      Slot* s = fh.enqueueLuma(fr.px.data(), fr.side, fr.side, fr.side, i);
+    for (size_t i = next_; i < std::min(n, next_ + per_); i++) {
+      const auto& fr = t_.frames[i];
+      Slot* s = fh_.enqueueLuma(fr.px.data(), fr.side, fr.side, fr.side, i);
       if (!s) throw wg::Error("trial: no free slot on the ring");
       slots.push_back(s);
     }
-    BatchOut out = fh.finish(fh.run(slots));
-    for (size_t j = 0; j < slots.size(); j++) {
-      const uint32_t i = (uint32_t)(k + j);
-      const auto& fr = t.frames[i];
-      const auto& fo = out.frames[j];
-      std::vector<char> seen(fr.blocks.size(), 0);
-      int wrong = 0;
-      for (const auto& rec : fo.records) {
-        const uint32_t b = rec.id & 0xff;
-        if ((rec.id & ~0xffu) != (ID_TAG | i << 8) || b >= fr.blocks.size() || memcmp(rec.payload.data(), fr.blocks[b].data(), XFER_BLOCK) != 0) { wrong++; continue; }
-        if (!seen[b]) { seen[b] = 1; r.verified++; its += rec.its; itsN++; }
-      }
-      const int missing = (int)std::count(seen.begin(), seen.end(), 0);
-      r.painted += (int)fr.blocks.size();
-      r.wrong += wrong;
-      if ((missing || wrong) && r.why.empty()) {
-        char m[240];
-        snprintf(m, sizeof m, "LIZARD-%d, %d sub-channels: %d of %zu blocks missing, %d verified wrong (found %d, version %d)", fr.ring, fr.subch, missing, fr.blocks.size(), wrong, (int)fo.finder.found, fo.version);
-        r.why = m;
-      }
-    }
+    at_ = next_;
+    count_ = slots.size();
+    next_ += count_;
+    f_ = fh_.run(slots);
   }
-  r.ok = r.verified == r.painted && r.wrong == 0;
-  r.its = itsN ? (double)its / itsN : 0;
-  r.ms = nowMs() - t0;
-  return r;
 }
 
-// ai: ---- a variant ----
+// ai: A blocking wait's outcome is the next step's to read: a lost device or a hang throws again in its ready().
+template <class T> static void drive(T& t) {
+  while (!t.step())
+    if (wg::Ticket* w = t.waiting()) try { w->wait(); } catch (const wg::Lost&) {}
+}
 
-// ai: The variant's LDPC forms in order, each with the float classifier, then the int8 twin with the first LDPC form
-// ai: that passed; an outcome the record holds is taken from it, so the frames are painted (frames()) and the lanes
-// ai: planned only when one runs. The variant is refused when no LDPC form passes (its other kernels are then what
-// ai: fails). A run that throws wg::Lost leaves its mark in the record for the caller.
-static bool trialVariant(FrontHalf& fh, FormRecord& rec, const std::function<const TrialFrames&()>& frames, const Log& log) {
-  const std::string v = fh.variant;
-  const auto names = fh.ldpcFormNames();
-  const TrialFrames* t = nullptr;
-  auto run = [&](const std::string& form) {
-    if (!t) { t = &frames(); fh.plan(t->side, t->side); }
-    rec.begin(v, form);
-    const TrialRun r = trialRun(fh, *t);
-    char m[200];
-    snprintf(m, sizeof m, ": %d of %d blocks, %d wrong, %.2f LDPC iterations a block, %.0f ms", r.verified, r.painted, r.wrong, r.its, r.ms);
-    log("trial: " + named(v, form) + m);
-    if (r.ok) rec.pass(v, form);
-    else rec.refuse(v, form, r.why);
-    return r.ok;
-  };
-  int first = -1;
-  for (int k = 0; k < (int)names.size(); k++) {
-    if (!fh.ldpcBuilt[k]) continue;
-    const std::string form = "ldpc:" + names[k];
-    bool ok = !rec.refused(v, form);
-    if (ok && !rec.passed(v, form)) { fh.useLdpc(k); ok = run(form); }
-    if (!ok) { fh.refuseLdpc(k); continue; }
-    if (first < 0) first = k;
+TrialRun trialRun(FrontHalf& fh, const TrialFrames& t) {
+  TrialBatches b(fh, t);
+  drive(b);
+  return b.r;
+}
+
+// ai: ---- the variants ----
+
+// ai: Each variant in turn (the device's order) while it is not refused: its decoder made (the device too where a hang
+// ai: let it go), then its LDPC forms in order, each with the float classifier, then the int8 twin with the first LDPC
+// ai: form that passed; an outcome the record holds is taken from it, so the frames are painted and the lanes planned
+// ai: only when a run is wanted. A variant whose LDPC forms all fail is refused (its other kernels are what fails). A
+// ai: hang or a lost device refuses what was in trial (the record's mark) and makes the device again; a setup that does
+// ai: not build here (memory, a pipeline) or the host's own error goes on to the next variant, no outcome recorded.
+Trial::Trial(GpuDecoder& d, DeviceMaker make, ReadFile read, std::vector<std::string> variants, double budget, FormRecord& rec, Log log, bool smart)
+    : d_(d), make_(std::move(make)), read_(std::move(read)), variants_(std::move(variants)), budget_(budget), rec_(rec), log_(std::move(log)), smart_(smart) {}
+
+void Trial::begin(const std::string& form, After after) {
+  if (!planned_) {
+    if (!frames_) {
+      frames_ = std::make_unique<TrialFrames>(paintTrial(d_.fh->S->tree["pictures"]));
+      char m[120];
+      snprintf(m, sizeof m, "trial: %zu known frames painted in %.0f ms (at most %u px a side)", frames_->frames.size(), frames_->paintMs, frames_->side);
+      log_(m);
+    }
+    d_.fh->plan(frames_->side, frames_->side);
+    planned_ = true;
   }
-  if (first < 0) {
-    if (!rec.refused(v, "")) rec.refuse(v, "", "no LDPC form read the known frames");
-    if (t) fh.unplan();
-    return false;
+  form_ = form;
+  after_ = after;
+  rec_.begin(d_.fh->variant, form);
+  run_ = std::make_unique<TrialBatches>(*d_.fh, *frames_);
+}
+
+bool Trial::step() {
+  while (at_ != At::Done) {
+    try {
+      if (run_) {
+        if (!run_->step()) return false;
+        const TrialRun r = run_->r;
+        run_.reset();
+        const std::string v = d_.fh->variant;
+        char m[200];
+        snprintf(m, sizeof m, ": %d of %d blocks, %d wrong, %.2f LDPC iterations a block, %.0f ms", r.verified, r.painted, r.wrong, r.its, r.ms);
+        log_("trial: " + named(v, form_) + m);
+        if (r.ok) rec_.pass(v, form_);
+        else rec_.refuse(v, form_, r.why);
+        if (after_ == After::Ldpc) {
+          if (!r.ok) d_.fh->refuseLdpc(k_);
+          else if (first_ < 0) first_ = k_;
+          k_++;
+        } else {
+          d_.fh->useTwin(false);
+          if (!r.ok) d_.fh->refuseTwin();
+        }
+        continue;
+      }
+      advance();
+    } catch (const wg::Lost& e) {
+      run_.reset();
+      rec_.lost(variants_[vi_], e.what());
+      d_.fh.reset();
+      d_.dev.reset();
+      at_ = At::Build;
+    } catch (const std::exception& e) {
+      run_.reset();
+      rec_.cancel();
+      log_("trial: " + variants_[vi_] + " not built: " + e.what());
+      d_.fh.reset();
+      vi_++;
+      at_ = At::Variant;
+    }
   }
-  // ai: LIZ_LDPC_FORM=<k> (an A/B's pin, front.cpp create) holds where its form passed
-  const char* lf = getenv("LIZ_LDPC_FORM");
-  const int pin = lf && *lf ? atoi(lf) : -1;
-  fh.ldpcBase = first;
-  fh.useLdpc(pin >= 0 && pin < (int)fh.ldpcBuilt.size() && fh.ldpcBuilt[pin] ? pin : first);
-  if (fh.hasTwin()) {
-    const std::string form = "classifier:int8";
-    bool ok = !rec.refused(v, form);
-    if (ok && !rec.passed(v, form)) { fh.useTwin(true); ok = run(form); fh.useTwin(false); }
-    if (!ok) fh.refuseTwin();
-  }
-  if (!rec.passed(v, "")) rec.pass(v, "");
-  if (t) fh.unplan();
   return true;
 }
 
-bool buildTrialled(GpuDecoder& d, const DeviceMaker& make, ReadFile read, const std::vector<std::string>& variants, double budget, FormRecord& rec, Log log, std::string& why, bool smart) {
-  std::unique_ptr<TrialFrames> frames;
-  for (const auto& v : variants) {
-    rec.setup(v, read(setupName(v)));
-    while (!rec.refused(v, "")) {
-      try {
-        if (!d.dev) d.dev = make();
-        d.fh = FrontHalf::create(*d.dev, read, v, budget, log, smart);
-        auto paint = [&]() -> const TrialFrames& {
-          if (!frames) {
-            frames = std::make_unique<TrialFrames>(paintTrial(d.fh->S->tree["pictures"]));
-            char m[120];
-            snprintf(m, sizeof m, "trial: %zu known frames painted in %.0f ms (at most %u px a side)", frames->frames.size(), frames->paintMs, frames->side);
-            log(m);
-          }
-          return *frames;
-        };
-        if (trialVariant(*d.fh, rec, paint, log)) return true;
-        d.fh.reset();
-      } catch (const wg::Lost& e) {
-        // ai: what was in trial refused (else the variant), and the device made again
-        rec.lost(v, e.what());
-        d.fh.reset();
-        d.dev.reset();
-      } catch (const std::exception& e) {
-        // ai: a setup that does not build here (memory, a pipeline) or the host's own error: the next variant, no
-        // ai: outcome recorded
-        rec.cancel();
-        log("trial: " + v + " not built: " + e.what());
-        d.fh.reset();
-        break;
+// ai: one move of the trial that launches no batch, or the one that launches it (begin)
+void Trial::advance() {
+  switch (at_) {
+    case At::Variant: {
+      if (vi_ >= variants_.size()) {
+        why = "no GPU variant read the known frames";
+        for (const auto& r : rec_.refusals()) why += "; " + r;
+        at_ = At::Done;
+        return;
       }
+      rec_.setup(variants_[vi_], read_(setupName(variants_[vi_])));
+      at_ = At::Build;
+      return;
     }
+    case At::Build: {
+      const std::string& v = variants_[vi_];
+      if (rec_.refused(v, "")) { vi_++; at_ = At::Variant; return; }
+      if (!d_.dev) d_.dev = make_();
+      d_.fh = FrontHalf::create(*d_.dev, read_, v, budget_, log_, smart_);
+      planned_ = false;
+      k_ = 0;
+      first_ = -1;
+      at_ = At::Ldpc;
+      return;
+    }
+    case At::Ldpc: {
+      FrontHalf& fh = *d_.fh;
+      const std::string v = fh.variant;
+      const auto names = fh.ldpcFormNames();
+      if (k_ < (int)names.size()) {
+        if (!fh.ldpcBuilt[k_]) { k_++; return; }
+        const std::string form = "ldpc:" + names[k_];
+        const bool ok = !rec_.refused(v, form);
+        if (ok && !rec_.passed(v, form)) { fh.useLdpc(k_); begin(form, After::Ldpc); return; }
+        if (!ok) fh.refuseLdpc(k_);
+        else if (first_ < 0) first_ = k_;
+        k_++;
+        return;
+      }
+      if (first_ < 0) {
+        if (!rec_.refused(v, "")) rec_.refuse(v, "", "no LDPC form read the known frames");
+        if (planned_) fh.unplan();
+        d_.fh.reset();
+        at_ = At::Build;   // ai: refused now: the next variant
+        return;
+      }
+      // ai: LIZ_LDPC_FORM=<k> (an A/B's pin, front.cpp create) holds where its form passed
+      const char* lf = getenv("LIZ_LDPC_FORM");
+      const int pin = lf && *lf ? atoi(lf) : -1;
+      fh.ldpcBase = first_;
+      fh.useLdpc(pin >= 0 && pin < (int)fh.ldpcBuilt.size() && fh.ldpcBuilt[pin] ? pin : first_);
+      at_ = At::Twin;
+      return;
+    }
+    case At::Twin: {
+      FrontHalf& fh = *d_.fh;
+      at_ = At::Finish;
+      if (!fh.hasTwin()) return;
+      const std::string form = "classifier:int8";
+      const bool ok = !rec_.refused(fh.variant, form);
+      if (ok && !rec_.passed(fh.variant, form)) { fh.useTwin(true); begin(form, After::Twin); return; }
+      if (!ok) fh.refuseTwin();
+      return;
+    }
+    case At::Finish: {
+      FrontHalf& fh = *d_.fh;
+      if (!rec_.passed(fh.variant, "")) rec_.pass(fh.variant, "");
+      if (planned_) fh.unplan();
+      ok = true;
+      at_ = At::Done;
+      return;
+    }
+    case At::Done: return;
   }
-  const auto refusals = rec.refusals();
-  why = "no GPU variant read the known frames";
-  for (const auto& r : refusals) why += "; " + r;
-  return false;
+}
+
+bool buildTrialled(GpuDecoder& d, const DeviceMaker& make, ReadFile read, const std::vector<std::string>& variants, double budget, FormRecord& rec, Log log, std::string& why, bool smart) {
+  Trial t(d, make, std::move(read), variants, budget, rec, std::move(log), smart);
+  drive(t);
+  why = t.why;
+  return t.ok;
 }
 
 }  // namespace lizard

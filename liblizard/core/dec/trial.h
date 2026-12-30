@@ -66,6 +66,26 @@ TrialFrames paintTrial(const json& pictures, double noise = TRIAL_NOISE);
 
 // ai: One decode of the frames in fh's forms as they stand (fh planned for them): ok when every block came back.
 struct TrialRun { bool ok = false; int painted = 0, verified = 0, wrong = 0; double its = 0, ms = 0; std::string why; };
+// ai: That decode in steps, nothing in a step blocking (a browser's WebGPU cannot): step launches the next batch or
+// ai: finishes the one in flight once it is ready, true once every frame is read (r its outcome); waiting the ticket a
+// ai: step waits on, null when none. fh measures nothing and tells its batcher nothing while it lives (trialling).
+class TrialBatches {
+ public:
+  TrialBatches(FrontHalf& fh, const TrialFrames& t);
+  ~TrialBatches();
+  bool step();
+  wg::Ticket* waiting() const { return f_ ? f_->ticket.get() : nullptr; }
+  TrialRun r;
+
+ private:
+  FrontHalf& fh_;
+  const TrialFrames& t_;
+  size_t per_ = 1, next_ = 0, at_ = 0, count_ = 0;
+  long its_ = 0, itsN_ = 0;
+  double t0_ = 0;
+  std::unique_ptr<InFlight> f_;
+};
+// ai: the same, driven to its end with blocking waits (the native tools')
 TrialRun trialRun(FrontHalf& fh, const TrialFrames& t);
 
 // ai: A device made again after a hang (the receiver's, as it made the first).
@@ -75,6 +95,38 @@ struct GpuDecoder { std::unique_ptr<wg::Device> dev; std::unique_ptr<FrontHalf> 
 // ai: refused forms left out; false with why where every variant is refused. A hang or a lost device in a trial refuses
 // ai: what ran and makes the device again.
 // ai: smart: FrontHalf::create's (the LDPC's learned stops, Smart decoding)
+// ai: Trial is that in steps (TrialBatches' rule: no step blocks; waiting the ticket the next step waits on), true
+// ai: once done with ok and why set; buildTrialled drives it to its end with blocking waits (a native start's).
+class Trial {
+ public:
+  Trial(GpuDecoder& d, DeviceMaker make, ReadFile read, std::vector<std::string> variants, double budget, FormRecord& rec, Log log, bool smart);
+  bool step();
+  wg::Ticket* waiting() const { return run_ ? run_->waiting() : nullptr; }
+  bool ok = false;
+  std::string why;
+
+ private:
+  enum class At { Variant, Build, Ldpc, Twin, Finish, Done };
+  enum class After { Ldpc, Twin };
+  void begin(const std::string& form, After after);
+  void advance();
+  GpuDecoder& d_;
+  DeviceMaker make_;
+  ReadFile read_;
+  std::vector<std::string> variants_;
+  double budget_;
+  FormRecord& rec_;
+  Log log_;
+  bool smart_;
+  At at_ = At::Variant;
+  After after_ = After::Ldpc;
+  size_t vi_ = 0;
+  int k_ = 0, first_ = -1;
+  bool planned_ = false;
+  std::string form_;
+  std::unique_ptr<TrialFrames> frames_;
+  std::unique_ptr<TrialBatches> run_;
+};
 bool buildTrialled(GpuDecoder& d, const DeviceMaker& make, ReadFile read, const std::vector<std::string>& variants, double budget, FormRecord& rec, Log log, std::string& why, bool smart = true);
 
 }  // namespace lizard

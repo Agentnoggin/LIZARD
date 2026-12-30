@@ -15,6 +15,7 @@ extern "C" {
 #include <cmath>
 #include <array>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -230,7 +231,7 @@ class FrontHalf {
   bool ldpcPending = false;
   // ai: the forms still to be timed on a finished batch (the classifier's int8 twin, the LDPC kernel's forms: measureTwins,
   // ai: measureLdpc, on the decoder's thread over that batch's frames); the receiver fills no batch meanwhile
-  bool measuring() const { return !twinForms.is_null() || ldpcPending; }
+  bool measuring() const { return !twinForms.is_null() || ldpcPending || !pend.empty(); }
   std::vector<bool> ldpcBuilt;   // ai: a form a device holds, every kernel of it built (Setup's unbuilt)
   // ai: The forms' trial (dec/trial.h, 2026-10-31) sets the form a batch runs by hand and leaves out a form that was
   // ai: wrong or hung on the known frames, for good: the first batch's timing then picks among the rest. trialling:
@@ -312,6 +313,13 @@ class FrontHalf {
   // ai: The batch read back once its ticket is done (waits for it), the batcher told, the twins measured if due; a
   // ai: throw gives the lane back.
   BatchOut finish(std::unique_ptr<InFlight> f);
+  // ai: A batch is finished once ready: its submit and its kept frames' copy done, so finish's waits return at once on
+  // ai: every backend (a browser's WebGPU cannot block). The measures a finish sets off (measureTwins, measureLdpc,
+  // ai: crossCheckLdpc) are submits of their own, pending on their lane (busy meanwhile) until poll finds them done and
+  // ai: completes them; poll says whether none is left. settle waits on them (the native tools' blocking form).
+  bool ready(const InFlight& f) const { return f.ticket->done() && (!f.keepTicket || f.keepTicket->done()); }
+  bool poll();
+  void settle();
   // ai: the readback buffers of kept frames let go on every lane no batch is using (decoder thread)
   void dropKeep();
   // ai: The LDPC forms' decision cross-check (lizard_gpu_check xcheck): with xcheck on, finish runs every form the
@@ -344,7 +352,23 @@ class FrontHalf {
   // ai: its own timestamp pair, C.TWIN_ROUNDS rounds in alternating order, the first untimed; labels name the forms being
   // ai: timed while the submit runs (timing); record says whether it recorded anything. Each arm's best ms a frame, 1e30
   // ai: for an arm that recorded nothing.
-  std::vector<double> timeArms(uint32_t A, int nb, std::vector<std::string> labels, const std::function<bool(wg::Encoder&, uint32_t)>& record);
+  void timeArms(Lane& ln, uint32_t A, int nb, std::vector<std::string> labels, const std::function<bool(wg::Encoder&, uint32_t)>& record,
+                std::function<void(const std::vector<double>&)> done, std::function<void(const std::string&)> fail,
+                std::vector<std::shared_ptr<void>> hold = {});
+  // ai: a measure's submit in flight: its read-back buffer, its lane, what completes it (fin over the mapped bytes) and
+  // ai: what an error in that says (fail; none: thrown on), the forms it times (inUse's while it runs), and every object
+  // ai: its commands use that nothing else keeps (hold: the query set, the resolve buffer, the arms' groups) until done
+  struct Pending {
+    std::shared_ptr<wg::Ticket> ticket;
+    BufP rd;
+    Lane* lane = nullptr;
+    std::function<void(const uint8_t*)> fin;
+    std::function<void(const std::string&)> fail;
+    std::vector<std::string> labels;
+    std::vector<std::shared_ptr<void>> hold;
+  };
+  std::deque<Pending> pend;
+  void pending(Pending p);
   void measureTwins(Lane& ln, int nb);
   void measureLdpc(Lane& ln, int nb);
   void crossCheckLdpc(Lane& ln, int nb);

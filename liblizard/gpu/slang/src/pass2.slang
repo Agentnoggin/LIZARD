@@ -24,7 +24,7 @@ struct ParamsBlock { uint yStride; uint partStride; uint size; float m2; float s
 struct RowsBlock { uint4 r[ROWS_N]; };
 [[vk::binding(6, 0)]] ConstantBuffer<RowsBlock> rows;
 [[vk::binding(7, 0)]] RWStructuredBuffer<STORE_T> sb;
-[[vk::binding(8, 0)]] RWStructuredBuffer<uint> counts;
+[[vk::binding(8, 0)]] RWStructuredBuffer<Atomic<uint>> counts;
 static const uint N = PICTURE_N;
 static const uint T = PICTURE_N / 8u;
 static const uint LS = BATCH + 1u;
@@ -68,7 +68,7 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
     sb[f * P.sStride + row.x + e] = ST(s);
   }
   if (tid == 0u) {
-    InterlockedAdd(counts[f * 8u + 1u], 1u);
-    InterlockedAdd(counts[f * 8u + 2u], row.y);
+    counts[f * 8u + 1u].add(1u);
+    counts[f * 8u + 2u].add(row.y);
   }
 }

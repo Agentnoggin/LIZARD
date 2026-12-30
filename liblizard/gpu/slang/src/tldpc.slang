@@ -36,8 +36,8 @@
 [[vk::binding(4, 0)]] RWStructuredBuffer<uint> V;
 [[vk::binding(5, 0)]] RWStructuredBuffer<int> ITS;
 // the record: its count, then its words (REC[0], REC[1 + i])
-[[vk::binding(6, 0)]] RWStructuredBuffer<uint> REC;
-[[vk::binding(7, 0)]] RWStructuredBuffer<uint> BCOUNTS;
+[[vk::binding(6, 0)]] RWStructuredBuffer<Atomic<uint>> REC;
+[[vk::binding(7, 0)]] RWStructuredBuffer<Atomic<uint>> BCOUNTS;
 struct TierCodeBlock { uint4 dims; uint4 rows[ROWV]; uint4 pairs[PAIRV]; uint4 pw[PW_VECS]; };
 [[vk::binding(8, 0)]] ConstantBuffer<TierCodeBlock> T;
 #include "lib/tab.slang"
@@ -377,8 +377,8 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
   if (exitCode == 2u) { its = -3; ran = it + 1u; }
   if (i == 0u) {
     ITS[slotV] = its;
-    InterlockedAdd(BCOUNTS[f * 8u + 3u], 1u);
-    InterlockedAdd(BCOUNTS[f * 8u + 7u], ran);
+    BCOUNTS[f * 8u + 3u].add(1u);
+    BCOUNTS[f * 8u + 7u].add(ran);
   }
   if (its < 0) {
     if (i == 0u) { V[slotV] = 3u; }
@@ -401,10 +401,10 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
     uint sl = 0u;
     if (all(crc == expect)) {
       V[slotV] = 1u;
-      InterlockedAdd(BCOUNTS[f * 8u + 4u], 1u);
+      BCOUNTS[f * 8u + 4u].add(1u);
       uint n;
-      InterlockedAdd(REC[0], 1u, n);
-      if (n < T.dims.w) { sl = n + 1u; InterlockedAdd(BCOUNTS[f * 8u + 5u], 1u); }
+      n = REC[0].add(1u);
+      if (n < T.dims.w) { sl = n + 1u; BCOUNTS[f * 8u + 5u].add(1u); }
     } else {
       V[slotV] = 4u;
     }
@@ -417,5 +417,5 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
   if (i == 0u) { word = f + 65536u * b; }
   else if (i == 1u) { word = uint(its); }
   else { word = packw[i - 2u]; }
-  REC[1u + base + i] = word;
+  REC[1u + base + i].store(word);
 }

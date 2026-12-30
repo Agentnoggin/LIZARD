@@ -157,7 +157,7 @@ static int dump(Ctx& c, std::string v, const std::string& dir) {
   std::vector<Slot*> slots;
   for (auto& f : frames) px.push_back(readAll(c.barcode + "/build/" + ref["source"].get<std::string>() + "/" + f["name"].get<std::string>()));
   for (size_t i = 0; i < px.size(); i++) slots.push_back(fh->enqueueLuma(px[i].data(), W, H, W, i));
-  auto out = fh->finish(fh->run(slots));
+  auto out = fh->finish(fh->run(slots)); fh->settle();
   Lane& ln = *fh->lanes[0];
   std::vector<std::pair<std::string, BufP>> bufs = {{"peaks", ln.peaksBuf}, {"counts", ln.countsBuf}, {"readings", ln.readingsBuf}, {"raw", ln.rawBuf}, {"acc", ln.accBuf},
     {"quads", ln.quadsBuf}, {"score", ln.scoreBuf}, {"result", ln.resultBuf}, {"maps", ln.mapsBuf}, {"resid", ln.residBuf}, {"meas", ln.measBuf}};
@@ -246,7 +246,7 @@ static int probe(Ctx& c, const std::string& v, const std::string& jobPath, const
     for (int i = 0; i < nb; i++) slots.push_back(fh->enqueueLuma(px[k + i].data(), wh[k + i].first, wh[k + i].second, wh[k + i].first, k + i));
     auto f = fh->run(slots, false, nb);
     Lane& ln = *f->lane;
-    auto bo = fh->finish(std::move(f));
+    auto bo = fh->finish(std::move(f)); fh->settle();
     const std::string bd = dir + "/batch" + std::to_string(out["batches"].size());
     std::filesystem::create_directories(bd);
     std::vector<std::pair<std::string, BufP>> bufs = {{"counts", ln.countsBuf}, {"peaks", ln.peaksBuf}, {"readings", ln.readingsBuf}, {"acc", ln.accBuf},
@@ -489,7 +489,7 @@ static int ingestCheck(Ctx& c, std::string v, const std::string& run = "") {
     hbs.push_back(hb);
     slots.push_back(fh->enqueueCamera(*ci, hb, x0, y0, S, S, slots.size()));
   }
-  auto out = fh->finish(fh->run(slots));
+  auto out = fh->finish(fh->run(slots)); fh->settle();
   int blocks = 0, found = 0;
   for (auto& fo : out.frames) { blocks += (int)fo.records.size(); found += fo.finder.found == 1; }
   int refBlocks = 0;
@@ -769,7 +769,7 @@ static int selftest(Ctx& c, std::string v) {
   fh->plan(W, H);
   std::vector<Slot*> slots;
   for (int i = 0; i < n; i++) slots.push_back(fh->enqueueLuma(px[i].data(), W, H, W, i));
-  auto out = fh->finish(fh->run(slots));
+  auto out = fh->finish(fh->run(slots)); fh->settle();
   const double TOLpx = 1, TOLcount = 0.1;
   int bad = 0, blocks = 0, refBlocks = 0;
   std::cout << "frame  found ring  corners(px)  word(v)   version  blocks(ref)  ids shared  raw(ref)" << std::endl;
@@ -887,7 +887,7 @@ static int replay(Ctx& c, const std::string& run, int limit, std::string v, bool
   long bad = 0, testFrames = 0;
   auto drain = [&]() {
     Lane* lane = flight.front()->lane;
-    auto out = fh->finish(std::move(flight.front()));
+    auto out = fh->finish(std::move(flight.front())); fh->settle();
     flight.pop_front();
     if (peaksOut.is_open()) {
       const auto pk = readBack(*c.dev, *lane->peaksBuf);
@@ -1098,7 +1098,7 @@ static int fromStdin(Ctx& c, const std::string& v, uint32_t W, uint32_t H, int o
     uint32_t records = 0;
     auto drain = [&]() {
       Lane* lane = flight.front()->lane;
-      auto o = fh->finish(std::move(flight.front()));
+      auto o = fh->finish(std::move(flight.front())); fh->settle();
       flight.pop_front();
       if (blocks) {
         for (const auto& fo : o.frames) {

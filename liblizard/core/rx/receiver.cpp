@@ -10,7 +10,6 @@
 #include "develop.h"
 #include "crops.h"
 #include "priority.h"
-#include "stream.h"
 #include "replay.h"
 #include "front.h"
 #include "trial.h"
@@ -128,7 +127,7 @@ class GpuReceiver : public Receiver {
  public:
   // ai: transfer: another receiver's to go on with (Receiver::create's from), null for one of its own (made in start)
   GpuReceiver(const ReceiverConfig& c, std::function<void(uint64_t)> release, std::shared_ptr<XferRx> transfer)
-      : cfg(c), releaseFn(std::move(release)), xfer(std::move(transfer)) {}
+      : cfg(c), read(c.readAssets ? ReadFile(c.readAssets) : readDir(c.assets)), releaseFn(std::move(release)), xfer(std::move(transfer)) {}
   ~GpuReceiver() override;
   // ai: software: whether a device of type CPU may run it (Receiver::create: gpu's, not auto's)
   bool start(std::string& why, bool software);
@@ -179,7 +178,11 @@ class GpuReceiver : public Receiver {
 
  private:
   std::shared_ptr<XferRx> transfer() const override { return xfer; }
+  double step() override;
+  bool decoding() const override { std::lock_guard<std::mutex> l(mu); return fh != nullptr; }
+  std::string failure() const override { std::lock_guard<std::mutex> l(mu); return trial || fh ? "" : error; }
   ReceiverConfig cfg;
+  ReadFile read;   // ai: the tree (cfg.readAssets, else cfg.assets' files)
   std::function<void(uint64_t)> releaseFn;
   // ai: the device, the decoder and the ingest: made in start by build (the forms' trial, dec/trial.h) and made again
   // ai: by recover after a hang or a lost device, under planMu held exclusive; push, the releaser and cameraClosed use
@@ -205,9 +208,13 @@ class GpuReceiver : public Receiver {
   std::atomic<bool> flushNow{false};       // ai: the camera closed: the staged frames go without waiting, until none is
   bool idle = true;                        // ai: mu: the decoder thread's last look found nothing staged, launched or in flight (drain)
   bool build(std::string& why);
+  void install(GpuDecoder& d);
+  // ai: a stepped receiver's trial (ReceiverConfig::stepped), moved on by step until the decoder is made or refused
+  GpuDecoder trialD;
+  std::unique_ptr<Trial> trial;
   std::atomic<bool> stop{false};
   std::thread decoderThread, releaserThread;
-  std::mutex mu;                          // ai: guards staging, the shape, the stats window, the last word
+  mutable std::mutex mu;                  // ai: guards staging, the shape, the stats window, the last word
   std::condition_variable cv;
   std::deque<Slot*> staging;
   // ai: Save replays: beside each staged frame, the replay that held it (Replay::hold) as it was staged, or none; the
@@ -255,7 +262,21 @@ class GpuReceiver : public Receiver {
   // ai: was delivered)
   void decoderLoop();
   void releaserLoop();
+  // ai: One turn of the decoder and of the releaser, nothing in either blocking (a browser's WebGPU cannot: its
+  // ai: completions come through the event loop of the one thread that holds the device), each saying what it waits
+  // ai: for; the native threads loop them (decoderLoop, releaserLoop), sleeping or waiting on cv as told.
+  enum class Next { Again, Gpu, Frames, NoDecoder, Failed };
+  // ai: the ms a turn that said `n` waits before the next (Frames: at most; a frame staged ends it)
+  static double waitOf(Next n) { return n == Next::Again ? 0 : n == Next::Gpu ? 0.5 : n == Next::Frames ? 5 : n == Next::NoDecoder ? 50 : 200; }
+  // ai: a stepped receiver's wait: its caller steps it again on the device's answer (wg webgpuOnAnswer), so a wait on
+  // ai: the GPU is only a bound (a hung submit still found by its ticket's hang bound), never a poll
+  static constexpr double STEPPED_GPU_MS = 100;
+  static double stepWait(Next n) { return n == Next::Gpu ? STEPPED_GPU_MS : waitOf(n); }
+  Next decodeStep();
+  bool releaseStep();   // ai: false: nothing more to give back now
   void drop(uint64_t tag) { releaseFn(tag); }
+  // ai: a frame let go undecoded, answered to onFrame (FrameReport::dropped)
+  void lost(uint64_t tag) { if (cfg.onFrame) { FrameReport r; r.tag = tag; r.dropped = true; cfg.onFrame(r); } }
   // ai: the last window as it was: its length (a window ends at the first batch delivered past a second) and the
   // ai: frames it processed. `last.arrived` and `last.processed` are rates; a count over the window is
   // ai: a rate only over lastSecs, and a share only over lastFrames (to 2026-10-01 the goodput counted the window as
@@ -264,7 +285,11 @@ class GpuReceiver : public Receiver {
   int lastFrames = 0;
   // ai: a batch launched with its leading n frames kept for `replay`
   struct Kept { std::shared_ptr<Replay> replay; int n = 0; };
-  void recover(const std::string& what, std::deque<std::unique_ptr<InFlight>>& flight, std::deque<Kept>& flightKept);
+  // ai: the decoder's batches in flight, oldest first, and beside each the frames it keeps and for which replay
+  std::deque<std::unique_ptr<InFlight>> flight;
+  std::deque<Kept> flightKept;
+  void finishFront();
+  void recover(const std::string& what);
   void deliver(BatchOut& out, const Kept& k);
   void rollWindow(double now);
   void openWindow(double now);
@@ -303,7 +328,7 @@ bool GpuReceiver::start(std::string& why, bool software) {
   // ai: (variantsIn). Before, the device's best was asked for whatever the assets held: an install of f32-sg alone
   // ai: asked for int8-sg's setup on the 4090 and lavapipe, which it lacks, so gpu failed and auto decoded on the C.
   const auto runs = variantsFor(*dev);
-  variants = variantsIn(cfg.assets, runs);
+  variants = variantsIn(read, runs);
   // ai: the device's best where the assets lack it and auto settles for less (said in the log)
   const std::string lacking = cfg.precision == "auto" && !variants.empty() && variants[0] != runs[0] ? runs[0] : "";
   if (cfg.precision != "auto") {
@@ -315,13 +340,23 @@ bool GpuReceiver::start(std::string& why, bool software) {
     std::string list;
     for (auto& v : runs) list += (list.empty() ? "" : " ") + v;
     why = runs.empty() ? "no GPU variant on " + dev->name
-                       : cfg.assets + " holds no " + (cfg.precision != "auto" ? cfg.precision + " " : "") + "variant " + dev->name + " runs (" + list + ")";
+                       : (cfg.readAssets ? std::string("the tree") : cfg.assets) + " holds no " + (cfg.precision != "auto" ? cfg.precision + " " : "") + "variant " + dev->name + " runs (" + list + ")";
     return false;
   }
   // ai: the web's budget on the S26 (Chrome's maxBufferSize, 2 GiB): the lanes, the ring and the tables within it
   budget = std::min<double>(2.0 * (1ull << 30), (double)dev->limits.maxBufferSize);
   // ai: the first variant whose forms' trial passes, its refused forms left out (dec/trial.h); none: the C
   forms = std::make_unique<FormRecord>(cfg.cacheDir, *dev, log);
+  if (cfg.stepped) {
+    // ai: the trial moved on by step (a browser's WebGPU answers on this thread's event loop); a device lost in it is
+    // ai: not made again inside a step: the trial goes on to refuse what is left, and the caller decodes on the C
+    if (!xfer) xfer = std::make_shared<XferRx>(cfg.storeDir, log);
+    trialD.dev = std::move(dev);
+    DeviceMaker make = []() -> std::unique_ptr<wg::Device> { throw wg::Error("the device was lost in the trial"); };
+    trial = std::make_unique<Trial>(trialD, make, read, variants, budget, *forms, log, cfg.smart);
+    log("receiver: the GPU decoder's trial begun (stepped)");
+    return true;
+  }
   if (!build(why)) return false;
   if (!xfer) xfer = std::make_shared<XferRx>(cfg.storeDir, log);
   decoderThread = std::thread([this] { sys::raiseThread(); decoderLoop(); });
@@ -340,10 +375,17 @@ bool GpuReceiver::build(std::string& why) {
     if (!cfg.cacheDir.empty()) dv->loadCache(cfg.cacheDir + "/pipeline.cache");
     return dv;
   };
-  const bool ok = buildTrialled(d, make, readDir(cfg.assets), variants, budget, *forms, log, why, cfg.smart);
+  const bool ok = buildTrialled(d, make, read, variants, budget, *forms, log, why, cfg.smart);
   dev = std::move(d.dev);
   if (!ok) return false;
-  auto c = CameraIngest::create(*dev, readDir(cfg.assets));
+  install(d);
+  return true;
+}
+
+// ai: A decoder whose trial passed (d's, its device already in dev) made the receiver's: its ingest, the receiver's
+// ai: clock; installed under mu (stats reads variant and zeroCopy there).
+void GpuReceiver::install(GpuDecoder& d) {
+  auto c = CameraIngest::create(*dev, read);
   d.fh->ingest = c.get();
   d.fh->epoch = epoch;
   dev->saveCache();
@@ -353,7 +395,25 @@ bool GpuReceiver::build(std::string& why) {
   variant = fh->variant;
   zeroCopy = !!ci;
   batchSize = std::max(1, fh->size());
-  return true;
+}
+
+// ai: A stepped receiver's turn: the trial moved on while it runs (frames pushed meanwhile dropped: no decoder yet),
+// ai: then the releaser's and the decoder's turns.
+double GpuReceiver::step() {
+  if (trial) {
+    if (!trial->step()) return trial->waiting() ? stepWait(Next::Gpu) : 0;
+    dev = std::move(trialD.dev);
+    const bool ok = trial->ok;
+    const std::string why = trial->why;
+    if (ok) install(trialD);
+    std::lock_guard<std::mutex> l(mu);
+    trial.reset();
+    if (!ok) error = "the GPU decoder: " + why;
+    if (cfg.log) cfg.log(ok ? "receiver: the GPU decoder, " + variant : "receiver: no GPU decoder: " + why);
+    return 0;
+  }
+  while (releaseStep()) {}
+  return stepWait(decodeStep());
 }
 
 // ai: A hang or a lost device mid-stream (wg::Lost, 2026-10-31), on the decoder thread: the forms in use refused
@@ -362,18 +422,20 @@ bool GpuReceiver::build(std::string& why) {
 // ai: unless a variant is new to it); the next frame plans as the first did. Frames that come meanwhile are dropped.
 // ai: With no variant left nothing more is decoded, error says why, and the next start takes the C (the record
 // ai: refuses every variant).
-void GpuReceiver::recover(const std::string& what, std::deque<std::unique_ptr<InFlight>>& flight, std::deque<Kept>& flightKept) {
+void GpuReceiver::recover(const std::string& what) {
   auto log = cfg.log ? cfg.log : [](const std::string&) {};
   log("decoder: " + what + ": made again without the forms in use");
   recovering = true;
   std::unique_lock<std::shared_mutex> planHeld(planMu);
   if (fh) for (const auto& form : fh->inUse()) forms->refuse(fh->variant, form, "hung or lost the device in use: " + what);
+  for (auto& f : flight) for (size_t i = 0; i < f->tags.size(); i++) if (f->slots[i]) lost(f->tags[i]);
   flight.clear();
   for (auto& k : flightKept) if (k.replay) k.replay->release(k.n);
   flightKept.clear();
   std::deque<std::shared_ptr<Replay>> staged;
   {
     std::lock_guard<std::mutex> l(mu);
+    for (auto* s : staging) lost(s->tag);
     staging.clear();
     stagingAt.clear();
     staged.swap(stagingReplay);
@@ -440,9 +502,9 @@ void GpuReceiver::push(const CameraFrame& f) {
     if (recovering) dropped = true;   // ai: the decoder being made again (recover holds planMu for seconds)
     if (dropped) win.dropped++;
   }
-  if (dropped) { drop(f.tag); return; }
+  if (dropped) { lost(f.tag); drop(f.tag); return; }
   std::shared_lock<std::shared_mutex> planHeld(planMu);
-  if (!fh) { { std::lock_guard<std::mutex> l(mu); win.dropped++; } drop(f.tag); return; }
+  if (!fh) { { std::lock_guard<std::mutex> l(mu); win.dropped++; } lost(f.tag); drop(f.tag); return; }
   Slot* got[2] = {nullptr, nullptr};
   uint64_t ready = 0;
   for (int k = 0; k < crops; k++) {
@@ -457,7 +519,7 @@ void GpuReceiver::push(const CameraFrame& f) {
     }
     if (got[k]) ready = std::max(ready, got[k]->ready);
   }
-  if (!got[0] && !got[1]) { { std::lock_guard<std::mutex> l(mu); win.dropped++; } drop(f.tag); return; }
+  if (!got[0] && !got[1]) { { std::lock_guard<std::mutex> l(mu); win.dropped++; } lost(f.tag); drop(f.tag); return; }
   // ai: the camera's buffer back once the last of its ingests has run (they complete in order on their queue); a
   // ai: luma or raw frame was copied into the slots' staging, so its buffer is free at once
   if (ready) { std::lock_guard<std::mutex> l(relMu); toRelease.push_back({ready, f.tag, now}); relCv.notify_one(); }
@@ -467,155 +529,172 @@ void GpuReceiver::push(const CameraFrame& f) {
   cv.notify_all();
 }
 
+// ai: The camera's buffers given back as their ingests complete (in order on their queue): the oldest's value read
+// ai: under planMu (a recover makes the ingest again), and an entry no longer at the front was given back by recover,
+// ai: with every other.
+bool GpuReceiver::releaseStep() {
+  Rel next;
+  {
+    std::lock_guard<std::mutex> l(relMu);
+    if (toRelease.empty()) return false;
+    next = toRelease.front();
+  }
+  bool done = false;
+  { std::shared_lock<std::shared_mutex> planHeld(planMu); try { done = ci && ci->done(next.value); } catch (const std::exception&) {} }
+  if (!done) return false;
+  {
+    std::lock_guard<std::mutex> l(relMu);
+    if (toRelease.empty() || toRelease.front().tag != next.tag || toRelease.front().value != next.value) return true;
+    toRelease.pop_front();
+  }
+  releaseFn(next.tag);
+  // ai: how long the camera's buffer was held (the app's reader has 32: past 32 frames' time the camera drops)
+  const double heldMs = now() - next.at;
+  std::lock_guard<std::mutex> l(mu);
+  win.held += heldMs; win.heldN++; win.heldMax = std::max(win.heldMax, heldMs);
+  return true;
+}
+
 void GpuReceiver::releaserLoop() {
   while (!stop) {
-    Rel next;
-    {
-      std::unique_lock<std::mutex> l(relMu);
-      relCv.wait_for(l, std::chrono::milliseconds(50), [&] { return stop || !toRelease.empty(); });
-      if (toRelease.empty()) continue;
-      next = toRelease.front();
-    }
-    // ai: the oldest ingest's value: ingests complete in order on their queue. The ingest under planMu (a recover makes
-    // ai: it again), and an entry no longer at the front was given back by recover, with every other
-    auto same = [&] { return !toRelease.empty() && toRelease.front().tag == next.tag && toRelease.front().value == next.value; };
-    for (bool done = false; !stop && !done;) {
-      { std::lock_guard<std::mutex> l(relMu); if (!same()) break; }
-      { std::shared_lock<std::shared_mutex> planHeld(planMu); try { done = ci && ci->done(next.value); } catch (const std::exception&) {} }
-      if (!done) std::this_thread::sleep_for(std::chrono::microseconds(300));
-    }
-    {
-      std::lock_guard<std::mutex> l(relMu);
-      if (!same()) continue;
-      toRelease.pop_front();
-    }
-    releaseFn(next.tag);
-    // ai: how long the camera's buffer was held (the app's reader has 32: past 32 frames' time the camera drops)
-    const double heldMs = now() - next.at;
-    std::lock_guard<std::mutex> l(mu);
-    win.held += heldMs; win.heldN++; win.heldMax = std::max(win.heldMax, heldMs);
+    if (releaseStep()) continue;
+    std::unique_lock<std::mutex> l(relMu);
+    if (toRelease.empty()) relCv.wait_for(l, std::chrono::milliseconds(50), [&] { return stop || !toRelease.empty(); });
+    else { l.unlock(); std::this_thread::sleep_for(std::chrono::microseconds(300)); }
   }
+}
+
+// ai: The oldest batch read back and delivered: taken off both deques first, so a finish that throws leaves nothing
+// ai: behind (before 2026-10-03 an emptied entry left at the front was dereferenced by the next loop), and the
+// ai: frames it kept let go.
+void GpuReceiver::finishFront() {
+  auto f = std::move(flight.front());
+  Kept k = std::move(flightKept.front());
+  flight.pop_front();
+  flightKept.pop_front();
+  BatchOut out;
+  try { out = fh->finish(std::move(f)); }
+  catch (...) { if (k.replay) k.replay->release(k.n); throw; }
+  deliver(out, k);
+}
+
+void GpuReceiver::decoderLoop() {
+  while (!stop) {
+    const Next n = decodeStep();
+    if (n == Next::Again) continue;
+    const std::chrono::duration<double, std::milli> w(waitOf(n));
+    if (n == Next::Frames) {
+      std::unique_lock<std::mutex> l(mu);
+      cv.wait_for(l, w, [&] { return stop || !staging.empty() || (!planned && shapeW); });
+    } else std::this_thread::sleep_for(w);
+  }
+  for (auto& f : flight) try { f->ticket->wait(); } catch (const std::exception&) {}   // ai: a lost device: nothing to wait for
+  for (auto& k : flightKept) if (k.replay) k.replay->release(k.n);
 }
 
 // ai: The plan on the first shape, then a launch whenever a frame is staged while fewer than inflight compute and a
 // ai: lane is free, taking every frame staged then up to the batcher's size or the cap (no wait for a full batch since
-// ai: 2026-10-08), and the oldest finished in order.
-void GpuReceiver::decoderLoop() {
-  std::deque<std::unique_ptr<InFlight>> flight;
-  std::deque<Kept> flightKept;   // ai: beside each batch in flight, the frames it keeps and for which replay
-  // ai: The oldest batch read back and delivered: taken off both deques first, so a finish that throws leaves nothing
-  // ai: behind (before 2026-10-03 an emptied entry left at the front was dereferenced by the next loop), and the
-  // ai: frames it kept let go.
-  auto finishFront = [&] {
-    auto f = std::move(flight.front());
-    Kept k = std::move(flightKept.front());
-    flight.pop_front();
-    flightKept.pop_front();
-    BatchOut out;
-    try { out = fh->finish(std::move(f)); }
-    catch (...) { if (k.replay) k.replay->release(k.n); throw; }
-    deliver(out, k);
-  };
-  while (!stop) {
-    uint32_t wantW = 0, wantH = 0;
-    if (!fh) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }   // ai: no variant left (recover)
-    try {
-      {
-        std::lock_guard<std::mutex> l(mu);
-        if (!planned && shapeW) { wantW = shapeW; wantH = shapeH; }
-      }
-      if (wantW) {
-        // ai: A plan clears the lanes and the ring (front.cpp plan: grown to the largest crop seen), so first the
-        // ai: batches in flight finish on their lanes and the frames staged on the old ring are let go (their camera
-        // ai: buffers went back once their ingests ran), with no push inside an enqueue meanwhile (planMu). The
-        // ai: first plan and a re-plan for a larger crop are one path. A plan that fails leaves the receiver with no
-        // ai: lanes: its crop is remembered (failedW x failedH) and a crop of another size later plans again.
-        std::unique_lock<std::shared_mutex> planHeld(planMu);
-        while (!flight.empty()) {
-          flight.front()->ticket->wait();
-          finishFront();
-        }
-        std::vector<Slot*> old;
-        std::vector<std::shared_ptr<Replay>> oldReplay;
-        {
-          std::lock_guard<std::mutex> l(mu);
-          old.assign(staging.begin(), staging.end()); oldReplay.assign(stagingReplay.begin(), stagingReplay.end());
-          staging.clear(); stagingReplay.clear(); stagingAt.clear();
-        }
-        for (auto* s : old) fh->release(s);
-        for (auto& r : oldReplay) if (r) r->release(1);
-        fh->bt.ringBatches = fill ? fh->bt.inflight + 1 : 1;
-        fh->plan(wantW, wantH);
-        std::lock_guard<std::mutex> l(mu);
-        planned = true;
-        error.clear();
-        if (cfg.log) cfg.log("plan: " + std::to_string(wantW) + " x " + std::to_string(wantH) + ", batches of " + std::to_string(fh->size()));
-        wantW = wantH = 0;
-      }
-      std::vector<Slot*> batch;
-      std::vector<std::shared_ptr<Replay>> batchReplay;
-      std::shared_ptr<Replay> recNow;
-      {
-        std::unique_lock<std::mutex> l(mu);
-        // ai: a batch goes as soon as a frame is staged and a lane is free, with every frame staged then, up to the
-        // ai: batcher's size or the cap where one is set (Receiver::batchCap; STAGE_BATCHES above); with full batches
-        // ai: asked (fillBatches: no lock steering the camera) only once that many are staged, the oldest staged has
-        // ai: waited FILL_MS or the camera closed
-        batchSize = std::max(1, fh->size());
-        const int c = cap.load();
-        const int full = c > 0 ? std::min(batchSize, c) : batchSize;
-        if (staging.empty()) flushNow = false;
-        const bool room = (int)flight.size() < fh->inflightMax() && fh->freeLane();
-        // ai: not while the decoder still times its forms on a finished batch (FrontHalf::measuring): that runs over the
-        // ai: batch's frames on this thread, so a full first batch held every launch long enough to drop frames (a 2:1
-        // ai: replay's first second, 31 halves of 120, 2026-11-08); until then launches go at once, as before
-        const bool filling = fill && !fh->measuring();
-        const bool ready = !staging.empty() && (!filling || (int)staging.size() >= full || flushNow || now() - stagingAt.front() >= FILL_MS);
-        if (room && ready) {
-          const int n = std::min<int>(full, (int)staging.size());
-          batch.assign(staging.begin(), staging.begin() + n);
-          batchReplay.assign(stagingReplay.begin(), stagingReplay.begin() + n);
-          staging.erase(staging.begin(), staging.begin() + n);
-          stagingReplay.erase(stagingReplay.begin(), stagingReplay.begin() + n);
-          stagingAt.erase(stagingAt.begin(), stagingAt.begin() + n);
-          if (staging.empty()) flushNow = false;
-        }
-        recNow = rec;
-        idle = batch.empty() && flight.empty() && staging.empty();
-        if (batch.empty() && flight.empty()) cv.wait_for(l, std::chrono::milliseconds(5));
-      }
-      if (!batch.empty()) {
-        // ai: Save replays: the batch's leading frames held for one replay are read off the ring with it and go to
-        // ai: that replay as the batch delivers; frames held for another (a run begun mid-batch) are let go. A batch
-        // ai: that cannot be recorded gives its ring slots back (released twice, a slot is simply free).
-        Kept k{batchReplay[0], 0};
-        if (k.replay) while (k.n < (int)batchReplay.size() && batchReplay[k.n] == k.replay) k.n++;
-        for (size_t i = k.n; i < batchReplay.size(); i++) if (batchReplay[i]) batchReplay[i]->release(1);
-        try {
-          flight.push_back(fh->run(batch, false, k.n));
-        } catch (...) {
-          for (auto* s : batch) fh->release(s);
-          if (k.replay) k.replay->release(k.n);
-          throw;
-        }
-        flightKept.push_back(std::move(k));
-      } else if (flight.empty() && !recNow) fh->dropKeep();
-      if (!flight.empty() && (flight.front()->ticket->done() || (int)flight.size() >= fh->inflightMax() || batch.empty())) {
-        if (!flight.front()->ticket->done()) { std::this_thread::sleep_for(std::chrono::microseconds(500)); continue; }
-        finishFront();
-      }
-    } catch (const wg::Lost& e) {
-      recover(e.what(), flight, flightKept);
-    } catch (const std::exception& e) {
+// ai: 2026-10-08), and the oldest finished in order once ready. A plan waits for the batches in flight and the
+// ai: measures pending to finish, launching none meanwhile.
+GpuReceiver::Next GpuReceiver::decodeStep() {
+  uint32_t wantW = 0, wantH = 0;
+  if (!fh) return Next::NoDecoder;   // ai: no variant left (recover)
+  try {
+    {
       std::lock_guard<std::mutex> l(mu);
-      error = (wantW ? "plan " + std::to_string(wantW) + " x " + std::to_string(wantH) + ": " : std::string()) + e.what();
-      if (wantW) { failedW = wantW; failedH = wantH; shapeW = shapeH = 0; planned = false; }
-      if (cfg.log) cfg.log(std::string(wantW ? "plan: " : "decoder: ") + e.what());
-      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      if (!planned && shapeW) { wantW = shapeW; wantH = shapeH; }
     }
+    if (wantW) {
+      // ai: A plan clears the lanes and the ring (front.cpp plan: grown to the largest crop seen), so first the
+      // ai: batches in flight finish on their lanes (each once ready, a step at a time: no launch meanwhile) and the
+      // ai: measures pending complete, then the frames staged on the old ring are let go (their camera buffers went
+      // ai: back once their ingests ran), with no push inside an enqueue meanwhile (planMu). The first plan and a
+      // ai: re-plan for a larger crop are one path. A plan that fails leaves the receiver with no lanes: its crop is
+      // ai: remembered (failedW x failedH) and a crop of another size later plans again.
+      while (!flight.empty() && fh->ready(*flight.front())) finishFront();
+      if (!fh->poll() || !flight.empty()) return Next::Gpu;
+      std::unique_lock<std::shared_mutex> planHeld(planMu);
+      std::vector<Slot*> old;
+      std::vector<std::shared_ptr<Replay>> oldReplay;
+      {
+        std::lock_guard<std::mutex> l(mu);
+        old.assign(staging.begin(), staging.end()); oldReplay.assign(stagingReplay.begin(), stagingReplay.end());
+        staging.clear(); stagingReplay.clear(); stagingAt.clear();
+      }
+      for (auto* s : old) { lost(s->tag); fh->release(s); }
+      for (auto& r : oldReplay) if (r) r->release(1);
+      fh->bt.ringBatches = fill ? fh->bt.inflight + 1 : 1;
+      fh->plan(wantW, wantH);
+      std::lock_guard<std::mutex> l(mu);
+      planned = true;
+      error.clear();
+      if (cfg.log) cfg.log("plan: " + std::to_string(wantW) + " x " + std::to_string(wantH) + ", batches of " + std::to_string(fh->size()));
+      wantW = wantH = 0;
+    }
+    fh->poll();   // ai: a measure the last finish set off, completed once its submit is done
+    std::vector<Slot*> batch;
+    std::vector<std::shared_ptr<Replay>> batchReplay;
+    std::shared_ptr<Replay> recNow;
+    {
+      std::unique_lock<std::mutex> l(mu);
+      // ai: a batch goes as soon as a frame is staged and a lane is free, with every frame staged then, up to the
+      // ai: batcher's size or the cap where one is set (Receiver::batchCap; STAGE_BATCHES above); with full batches
+      // ai: asked (fillBatches: no lock steering the camera) only once that many are staged, the oldest staged has
+      // ai: waited FILL_MS or the camera closed
+      batchSize = std::max(1, fh->size());
+      const int c = cap.load();
+      const int full = c > 0 ? std::min(batchSize, c) : batchSize;
+      if (staging.empty()) flushNow = false;
+      const bool room = (int)flight.size() < fh->inflightMax() && fh->freeLane();
+      // ai: not while the decoder still times its forms on a finished batch (FrontHalf::measuring): that runs over the
+      // ai: batch's frames on this thread, so a full first batch held every launch long enough to drop frames (a 2:1
+      // ai: replay's first second, 31 halves of 120, 2026-11-08); until then launches go at once, as before
+      const bool filling = fill && !fh->measuring();
+      const bool ready = !staging.empty() && (!filling || (int)staging.size() >= full || flushNow || now() - stagingAt.front() >= FILL_MS);
+      if (room && ready) {
+        const int n = std::min<int>(full, (int)staging.size());
+        batch.assign(staging.begin(), staging.begin() + n);
+        batchReplay.assign(stagingReplay.begin(), stagingReplay.begin() + n);
+        staging.erase(staging.begin(), staging.begin() + n);
+        stagingReplay.erase(stagingReplay.begin(), stagingReplay.begin() + n);
+        stagingAt.erase(stagingAt.begin(), stagingAt.begin() + n);
+        if (staging.empty()) flushNow = false;
+      }
+      recNow = rec;
+      idle = batch.empty() && flight.empty() && staging.empty();
+    }
+    if (!batch.empty()) {
+      // ai: Save replays: the batch's leading frames held for one replay are read off the ring with it and go to
+      // ai: that replay as the batch delivers; frames held for another (a run begun mid-batch) are let go. A batch
+      // ai: that cannot be recorded gives its ring slots back (released twice, a slot is simply free).
+      Kept k{batchReplay[0], 0};
+      if (k.replay) while (k.n < (int)batchReplay.size() && batchReplay[k.n] == k.replay) k.n++;
+      for (size_t i = k.n; i < batchReplay.size(); i++) if (batchReplay[i]) batchReplay[i]->release(1);
+      try {
+        flight.push_back(fh->run(batch, false, k.n));
+      } catch (...) {
+        for (auto* s : batch) { lost(s->tag); fh->release(s); }
+        if (k.replay) k.replay->release(k.n);
+        throw;
+      }
+      flightKept.push_back(std::move(k));
+    } else if (flight.empty() && !recNow) fh->dropKeep();
+    if (!flight.empty() && (fh->ready(*flight.front()) || (int)flight.size() >= fh->inflightMax() || batch.empty())) {
+      if (!fh->ready(*flight.front())) return Next::Gpu;
+      finishFront();
+      return Next::Again;
+    }
+    return batch.empty() && flight.empty() ? Next::Frames : Next::Again;
+  } catch (const wg::Lost& e) {
+    recover(e.what());
+    return Next::Again;
+  } catch (const std::exception& e) {
+    std::lock_guard<std::mutex> l(mu);
+    error = (wantW ? "plan " + std::to_string(wantW) + " x " + std::to_string(wantH) + ": " : std::string()) + e.what();
+    if (wantW) { failedW = wantW; failedH = wantH; shapeW = shapeH = 0; planned = false; }
+    if (cfg.log) cfg.log(std::string(wantW ? "plan: " : "decoder: ") + e.what());
+    return Next::Failed;
   }
-  for (auto& f : flight) try { f->ticket->wait(); } catch (const std::exception&) {}   // ai: a lost device: nothing to wait for
-  for (auto& k : flightKept) if (k.replay) k.replay->release(k.n);
 }
 
 // ai: a batch's frames: the last word read noted, the verified blocks to the transfer frame by frame (its judge and
@@ -643,6 +722,17 @@ void GpuReceiver::deliver(BatchOut& out, const Kept& k) {
     std::vector<Block> blocks;
     for (auto& r : fo.records) { Block b; memcpy(b.bytes.data(), r.payload.data(), b.bytes.size()); blocks.push_back(b); }
     const FrameVerdict v = xfer->frame(blocks);
+    if (cfg.onFrame) {
+      FrameReport r;
+      r.tag = fo.tag; r.ms = out.gpuMs && out.carried > 0 ? *out.gpuMs / out.carried : 0;
+      r.found = fo.finder.found == 1; r.ring = fo.ring; r.n = fo.n; r.hasWord = fo.hasWord;
+      r.version = fo.word.version; r.fps = fo.word.fps; r.delay = fo.word.delay;
+      for (int t = 0; t < 6 && t < OB_TIERS; t++) r.count[t] = fo.word.count[t];
+      for (int q = 0; q < 8; q++) r.quad[q] = fo.finder.corners[q];
+      r.pilotSubch = fo.pilotSubch;
+      r.seen = v.seen; r.bad = v.bad; r.judged = v.judged; r.fresh = v.fresh; r.test = v.test; r.blocks = (int)blocks.size();
+      cfg.onFrame(r);
+    }
     std::lock_guard<std::mutex> l(mu);
     // ai: a frame of a stream the camera has closed since (staged or in flight at the close) counts in no window; its
     // ai: blocks, its row, the totals and the word as every frame's
@@ -910,6 +1000,16 @@ void CpuReceiver::done(CpuFrameOut&& out) {
   std::vector<Block> blocks(out.blockBytes ? out.blocks.size() / out.blockBytes : 0);
   for (size_t b = 0; b < blocks.size(); b++) memcpy(blocks[b].bytes.data(), out.blocks.data() + b * out.blockBytes, blocks[b].bytes.size());
   const FrameVerdict v = xfer->frame(blocks);
+  if (cfg.onFrame) {
+    FrameReport r;
+    r.tag = out.tag; r.ms = out.ms; r.found = out.found; r.ring = out.ring; r.n = out.n; r.hasWord = out.hasWord;
+    r.version = out.version; r.fps = out.fps; r.delay = out.delay;
+    for (int t = 0; t < 6; t++) r.count[t] = out.count[t];
+    for (int q = 0; q < 8; q++) r.quad[q] = out.quad[q];
+    r.pilotSubch = out.pilotSubch;
+    r.seen = v.seen; r.bad = v.bad; r.judged = v.judged; r.fresh = v.fresh; r.test = v.test; r.blocks = (int)blocks.size();
+    cfg.onFrame(r);
+  }
   std::lock_guard<std::mutex> l(mu);
   // ai: a frame of a stream the camera has closed since (a worker's at the close) counts in no window (GpuReceiver's
   // ai: deliver)
@@ -978,8 +1078,6 @@ std::string CpuReceiver::stats() {
 // ai: why it is not the GPU's goes to the C's stats as gpuWhy ("a software Vulkan device: llvmpipe (...)"). transfer:
 // ai: the one to go on with (create's from), null for one of its own.
 static std::unique_ptr<Receiver> made(const ReceiverConfig& c, std::function<void(uint64_t tag)> release, std::shared_ptr<XferRx> transfer) {
-  // ai: pc: this end decodes nothing, its frames go to a PC that does (stream.h); the transfer is the PC's
-  if (c.decoder == "pc") return makeStreamReceiver(c, std::move(release));
   std::string why;
   if (c.decoder != "cpu") {
     try {
@@ -1001,6 +1099,10 @@ std::unique_ptr<Receiver> Receiver::create(const ReceiverConfig& c, std::functio
 
 std::unique_ptr<Receiver> Receiver::create(const ReceiverConfig& c, std::function<void(uint64_t tag)> release, Receiver& from) {
   return made(c, std::move(release), from.transfer());
+}
+
+std::unique_ptr<Receiver> Receiver::create(const ReceiverConfig& c, std::function<void(uint64_t tag)> release, std::shared_ptr<XferRx> transfer) {
+  return made(c, std::move(release), std::move(transfer));
 }
 
 }  // namespace lizard

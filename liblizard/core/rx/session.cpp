@@ -530,7 +530,8 @@ struct Session::Impl {
     // ai: a frame's release: a camera's own buffer let go (holds); a luma frame's has nothing to let go
     const auto rel = [this](uint64_t tag) { onRelease(tag); };
     try {
-      auto r = from ? Receiver::create(rc, rel, *from) : Receiver::create(rc, rel);
+      // ai: pc: this end decodes nothing, its frames go to a PC that does (stream.h); the transfer is the PC's
+      auto r = decoder == "pc" ? makeStreamReceiver(rc, rel) : from ? Receiver::create(rc, rel, *from) : Receiver::create(rc, rel);
       if (!r) {
         w = "the receiver could not be made";
         return nullptr;

@@ -39,7 +39,7 @@ std::vector<std::string> variantsFor(const wg::Device& d);
 // ai: Of variants, in their order, those a generated tree holds (setup/<variant>.json; an install carries a variant
 // ai: whole, its modules and blobs with it, cmake/gpu_files.cmake): an install may hold only some of the six
 // ai: (LIZ_GPU_VARIANTS, the AAR's lizardVariants), and the receiver chooses among those.
-std::vector<std::string> variantsIn(const std::string& root, const std::vector<std::string>& variants);
+std::vector<std::string> variantsIn(const ReadFile& read, const std::vector<std::string>& variants);
 
 struct Setup {
   json tree;            // ai: the variant's tree (made.tree's values, the back half built at backB among its backs)

@@ -1172,7 +1172,7 @@ void FrontHalf::measureLdpc(Lane& ln, int nb) {
   std::vector<std::string> labels;
   for (uint32_t i = 0; i < A; i++) if (ldpcBuilt[i] && (int)i != ldpcBase) labels.push_back("ldpc:" + names[i].get<std::string>());
   // ai: a form left out records an empty pass (its queries written) and times 1e30
-  const std::vector<double> best = timeArms(A, nb, labels, [&](wg::Encoder& e, uint32_t i) {
+  timeArms(ln, A, nb, labels, [&](wg::Encoder& e, uint32_t i) {
     const json& steps = i ? st["ldpcAlts"][i - 1] : st["ldpc"];
     for (size_t q = 0; ldpcBuilt[i] && q < b.rldpc.size(); q++) {
       const json& step = steps[q];
@@ -1181,14 +1181,15 @@ void FrontHalf::measureLdpc(Lane& ln, int nb) {
       dispatchRule(e, *b.args, step, q != 0);
     }
     return (bool)ldpcBuilt[i];
-  });
-  ldpcForm = 0;
-  for (uint32_t i = 1; i < A; i++) if (best[i] < best[ldpcForm]) ldpcForm = (int)i;
-  const json& forms = st["ldpcForms"];
-  json ldpcTimes = {{"frames", nb}, {"by", "timestamps"}};
-  for (uint32_t i = 0; i < A; i++) if (ldpcBuilt[i]) ldpcTimes[forms[i].get<std::string>()] = best[i];
-  ldpcTimes["kept"] = forms[ldpcForm];
-  log("LDPC forms timed on " + std::to_string(nb) + " frames: " + ldpcTimes.dump());
+  }, [this, A, nb](const std::vector<double>& best) {
+    const json& forms = S->back()["rule"]["ldpcForms"];
+    ldpcForm = 0;
+    for (uint32_t i = 1; i < A; i++) if (best[i] < best[ldpcForm]) ldpcForm = (int)i;
+    json ldpcTimes = {{"frames", nb}, {"by", "timestamps"}};
+    for (uint32_t i = 0; i < A; i++) if (ldpcBuilt[i]) ldpcTimes[forms[i].get<std::string>()] = best[i];
+    ldpcTimes["kept"] = forms[ldpcForm];
+    log("LDPC forms timed on " + std::to_string(nb) + " frames: " + ldpcTimes.dump());
+  }, [this](const std::string& why) { log("LDPC forms not timed (" + why + "): the first"); });
 }
 
 // ai: The cross-check (front.h LdpcCheck): BCOUNTS read before, then each built form's dispatches on the lane as the
@@ -1198,7 +1199,6 @@ void FrontHalf::measureLdpc(Lane& ln, int nb) {
 // ai: these.
 void FrontHalf::crossCheckLdpc(Lane& ln, int nb) {
   const json& st = S->back()["rule"];
-  const json& forms = st["ldpcForms"];
   auto& b = *ln.back;
   const uint32_t A = 1 + (st.contains("ldpcAlts") ? (uint32_t)st["ldpcAlts"].size() : 0);
   const uint64_t vB = S->back()["bytes"]["V"], iB = S->back()["bytes"]["ITS"], cB = S->back()["bytes"]["BCOUNTS"], one = vB + iB + cB;
@@ -1221,8 +1221,9 @@ void FrontHalf::crossCheckLdpc(Lane& ln, int nb) {
     e.copyBufferToBuffer(*b.ITS, 0, *rd, cB + one * i + vB, iB);
     e.copyBufferToBuffer(*b.counts, 0, *rd, cB + one * i + vB + iB, cB);
   }
-  dev.submit(e)->wait();
-  const uint8_t* m = dev.read(*rd, 0, rd->size);
+  pending({dev.submit(e), rd, &ln, [this, nb, A, vB, iB, cB, one](const uint8_t* m) {
+  const json& st = S->back()["rule"];
+  const json& forms = st["ldpcForms"];
   const uint64_t blocksMax = S->back()["dims"]["blocksMax"], n = (uint64_t)nb * blocksMax;
   auto V = [&](uint32_t i) { return (const uint32_t*)(m + cB + one * i); };
   auto I = [&](uint32_t i) { return (const int32_t*)(m + cB + one * i + vB); };
@@ -1248,9 +1249,12 @@ void FrontHalf::crossCheckLdpc(Lane& ln, int nb) {
     }
     for (int f = 0; f < nb; f++) { const long a = ran(i, f), c = ran(r, f); x.ran += a; x.refRan += c; x.framesApart += a != c; }
   }
+  }, nullptr, {}});
 }
 
-std::vector<double> FrontHalf::timeArms(uint32_t A, int nb, std::vector<std::string> labels, const std::function<bool(wg::Encoder&, uint32_t)>& record) {
+void FrontHalf::timeArms(Lane& ln, uint32_t A, int nb, std::vector<std::string> labels, const std::function<bool(wg::Encoder&, uint32_t)>& record,
+                         std::function<void(const std::vector<double>&)> done, std::function<void(const std::string&)> fail,
+                         std::vector<std::shared_ptr<void>> hold) {
   const uint32_t R = C.TWIN_ROUNDS;
   auto qs = dev.createQuerySet(2 * A * R);
   auto res = dev.createBuffer(16ull * A * R, wg::QUERY_RESOLVE | wg::COPY_SRC);
@@ -1267,16 +1271,41 @@ std::vector<double> FrontHalf::timeArms(uint32_t A, int nb, std::vector<std::str
   }
   e.resolveQuerySet(*qs, 0, qs->count, *res, 0);
   e.copyBufferToBuffer(*res, 0, *rd, 0, res->size);
-  timing = std::move(labels);
-  dev.submit(e)->wait();
-  timing.clear();
-  const uint64_t* t = (const uint64_t*)dev.read(*rd, 0, rd->size);
-  std::vector<double> best(A, 1e30);
-  for (uint32_t r = 1; r < R; r++) for (uint32_t i = 0; i < A; i++) {
-    const uint32_t k = r * A + i;
-    if (used[i]) best[i] = std::min(best[i], (double)((t[2 * k + 1] - t[2 * k]) & dev.timestampMask) * dev.timestampPeriod / 1e6 / nb);
+  pending({dev.submit(e), rd, &ln, [this, A, R, nb, used, done](const uint8_t* m) {
+    const uint64_t* t = (const uint64_t*)m;
+    std::vector<double> best(A, 1e30);
+    for (uint32_t r = 1; r < R; r++) for (uint32_t i = 0; i < A; i++) {
+      const uint32_t k = r * A + i;
+      if (used[i]) best[i] = std::min(best[i], (double)((t[2 * k + 1] - t[2 * k]) & dev.timestampMask) * dev.timestampPeriod / 1e6 / nb);
+    }
+    done(best);
+  }, std::move(fail), std::move(labels), std::move(hold)});
+  pend.back().hold.push_back(qs);
+  pend.back().hold.push_back(res);
+}
+
+void FrontHalf::pending(Pending p) {
+  p.lane->busy = true;
+  pend.push_back(std::move(p));
+  timing = pend.front().labels;
+}
+
+bool FrontHalf::poll() {
+  while (!pend.empty() && pend.front().ticket->done()) {
+    Pending p = std::move(pend.front());
+    pend.pop_front();
+    if (std::none_of(pend.begin(), pend.end(), [&](const Pending& q) { return q.lane == p.lane; })) p.lane->busy = false;
+    timing = pend.empty() ? std::vector<std::string>{} : pend.front().labels;
+    const uint8_t* m = dev.read(*p.rd, 0, p.rd->size);
+    try { p.fin(m); }
+    catch (const wg::Lost&) { throw; }
+    catch (const std::exception& ex) { if (!p.fail) throw; p.fail(ex.what()); }
   }
-  return best;
+  return pend.empty();
+}
+
+void FrontHalf::settle() {
+  while (!pend.empty()) { pend.front().ticket->wait(); poll(); }
 }
 
 // ai: The classifier, where it has an int8 twin, timed in both forms on this batch's first nb frames (still on its
@@ -1291,19 +1320,20 @@ void FrontHalf::measureTwins(Lane& ln, int nb) {
   Arm arms[2] = {{S->tree["weightsPrecision"].get<std::string>(), classify, weightsBuf, nullptr},
                  {"int8", S->pair(tf["large"]["pipe"]), S->bufPtr(tf["large"]["buf"]), nullptr}};
   for (auto& a : arms) { a.group = netGroup(ln, a.pipe, *a.buf); a.x = ceilDiv((uint32_t)cap, a.pipe.P); }
-  const std::vector<double> best = timeArms(2, nb, {"classifier:int8"}, [&](wg::Encoder& e, uint32_t i) {
+  timeArms(ln, 2, nb, {"classifier:int8"}, [&](wg::Encoder& e, uint32_t i) {
     e.setPipeline(*arms[i].pipe.p);
     e.setBindGroup(*arms[i].group);
     e.dispatch(arms[i].x, (uint32_t)nb);
     return true;
-  });
-  const Arm& keep = best[1] < best[0] ? arms[1] : arms[0];
-  json out = {{"frames", nb}, {"by", "timestamps"}, {"large", {{arms[0].precision, best[0]}, {"int8", best[1]}, {"kept", keep.precision}}}};
-  if (&keep != &arms[0]) { classify = keep.pipe; weightsBuf = keep.buf; S->tree["weightsPrecision"] = "int8"; }
-  nets["large"] = keep.precision;
-  for (auto& l : lanes) bindNets(*l);
-  log("int8 twins measured on " + std::to_string(nb) + " frames: " + out.dump());
-  log("nets: bank " + nets["bank"].dump() + ", classifier " + nets["large"].dump());
+  }, [this, nb, a0 = arms[0], a1 = arms[1]](const std::vector<double>& best) {
+    const Arm& keep = best[1] < best[0] ? a1 : a0;
+    json out = {{"frames", nb}, {"by", "timestamps"}, {"large", {{a0.precision, best[0]}, {"int8", best[1]}, {"kept", keep.precision}}}};
+    if (&keep != &a0) { classify = keep.pipe; weightsBuf = keep.buf; S->tree["weightsPrecision"] = "int8"; }
+    nets["large"] = keep.precision;
+    for (auto& l : lanes) bindNets(*l);
+    log("int8 twins measured on " + std::to_string(nb) + " frames: " + out.dump());
+    log("nets: bank " + nets["bank"].dump() + ", classifier " + nets["large"].dump());
+  }, [this](const std::string& why) { log("int8 twins not measured (" + why + "): the float files"); }, {arms[0].group, arms[1].group});
 }
 
 std::vector<std::string> FrontHalf::ldpcFormNames() const {
@@ -1358,11 +1388,11 @@ std::pair<int, std::string> Batcher::limitFor(int n) const {
   if (cap < Bm) { Bm = cap; why = capWhy; }
   if (Bm > (int)fh->C.B_CEIL) { Bm = (int)fh->C.B_CEIL; why = "the ceiling of " + std::to_string(fh->C.B_CEIL) + " a batch (past it there is nothing left to amortise)"; }
   if (Bm < 1) { Bm = 1; why = "memory: batches of 1"; }
-  // ai: the setup holds back halves at gen's BACK_B alone (32, 16, 8, 4, 2, 1; the web builds one at any size): the
-  // ai: largest of them under the limit (lavapipe at 2,100 px allowed 28, and planned nothing, 2026-10-04)
+  // ai: gen compiles the back half's modules at build::BACK_SIZES alone (32, 16, 8, 4, 2, 1): the largest of them under
+  // ai: the limit, the setup making its back half there (Setup::backTree), whichever it holds now
   const int limit = Bm;
-  while (Bm > 1 && !fh->S->tree["backs"].contains(std::to_string(Bm))) Bm--;
-  if (Bm < limit) why += "; the setup's back halves round it to " + std::to_string(Bm);
+  for (int b : build::BACK_SIZES) if (b <= limit) { Bm = b; break; }
+  if (Bm < limit) why += "; gen's back halves round it to " + std::to_string(Bm);
   return {Bm, why};
 }
 

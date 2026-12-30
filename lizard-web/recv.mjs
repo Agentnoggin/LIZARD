@@ -6,8 +6,9 @@
 // navigator.hardwareConcurrency (core/cpu/pool.h, the policy this page's pool had): a phone that keeps up with one
 // decoder runs one, and stays cooler. The page tells it each frame lost and each second; the decoders' verified blocks
 // go to the transfer inside the engine (the judge, the dedupe, the fountain and the store, the C's), never through here.
-// ai: The engine runs the C in wasm: the page decodes on the CPU alone (its WebGPU decoder went
-// ai: 2026-10-25 and, back from 2026-11-06, again 2026-11-22; the Android and desktop apps run the GPU decoder natively).
+// ai: The engine runs the C in wasm and, with GPU acceleration on where the browser has WebGPU, the apps' GPU decoder
+// ai: over it (core/rx/receiver.h, stepped on the engine's thread; 2026-12-28): the C decodes until its trial passes,
+// ai: and again where it fails (eng.decoder says which).
 // ai: The whole receiver is blind (2026-09-26): the decoder is told nothing, each frame is read at the picture
 // ai: size and version its own word names, its blocks judged from the light (a test frame is known by its blocks'
 // ai: bytes), nothing carries between frames beyond a batch, and a file comes from its session header in the light. Nothing is fetched
@@ -79,7 +80,7 @@ const VFC = typeof HTMLVideoElement !== "undefined" && !!HTMLVideoElement.protot
 // ai: handed it and not yet answered (inflight; a decoder is idle while fewer than size), where its store is, and whether
 // ai: it takes VideoFrames
 const engine = new Worker(new URL("./engine-worker.mjs", import.meta.url), { type: "module" });
-const eng = { ready: false, size: 0, ceiling: 0, inflight: 0, store: "", storeWhy: "", frames: false, readyAt: 0, bootAt: performance.now() };
+const eng = { ready: false, size: 0, ceiling: 0, inflight: 0, store: "", storeWhy: "", frames: false, readyAt: 0, bootAt: performance.now(), decoder: "cpu", gpuWhy: "" };
 // ai: config: what the receiver is: the transfer's store (?store=memory) and the pool's bounds (?workers=)
 let config = null, track = null, file = "", busySkips = 0;
 // ai: Files played as the camera (2026-11-07, the apps' File; a list since 2026-11-09, the apps' ReceiveUpload): the
@@ -100,7 +101,7 @@ let band = null, bandSeen = null;
 // ai: What the light says: LIZARD's word.
 function showCfg() {
   const light = !band ? "no format word read yet" : `${NAME(subchOf(band.version))} from the band`;
-  $("cfg").textContent = `light: ${light}`;
+  $("cfg").textContent = `light: ${light}; decoder: ${eng.decoder}${eng.gpuWhy ? ` (${eng.gpuWhy})` : ""}`;
 }
 // ai: An error's popup (#errDlg, send.mjs showErr's twin): what happened the title, what it touched the body, a body
 // ai: opening on a plain word capitalised; OK closes it
@@ -487,6 +488,8 @@ let xferRoot = "";
 engine.onmessage = ({ data: m }) => {
   if (m.type === "ready") { Object.assign(eng, { ready: true, size: m.size, ceiling: m.ceiling, store: m.store, storeWhy: m.storeWhy, frames: !!m.frames, readyAt: performance.now() }); showState(); return fileRoom(); }
   if (m.type === "result" || m.type === "busy") { eng.inflight = Math.max(0, eng.inflight - 1); onResult(m); return fileRoom(); }
+  // ai: the decoder in use: "gpu" once its trial passed, "cpu" before and where it failed (why)
+  if (m.type === "decoder") { eng.decoder = m.decoder; eng.gpuWhy = m.why ?? ""; if (m.why) console.info(`GPU decoder: ${m.why}`); showCfg(); return; }
   if (m.type === "xfer" && m.header?.root && m.header.root !== xferRoot) {
     // ai: the dedupe kept: a block names its file by its TOI (src/xfer.h; the ids were cleared here until 2026-11-19)
     if (xferRoot) { file = ""; tFirst = 0; avgAt = 0; }
@@ -569,11 +572,12 @@ function take(m) {
   }
   if (!tFirst && m.seen && !m.test) tFirst = m.tag;   // ai: the test stream's frames are no file's, so its time is not the file's
 }
+function gpuOn() { return !!navigator.gpu && $("dec").value === "gpu"; }
 // ai: The receiver, once a page (engine-worker.mjs config): LIZARD's decoders told nothing (every picture of the ladder,
 // ai: each at its top: the word names which, and a receiver reads any version it names), the transfer's store, the
 // ai: pool's bounds.
 function setConfig() {
-  config = { store: STORE, workers: FIXED, ceiling: CORES };
+  config = { store: STORE, workers: FIXED, ceiling: CORES, gpu: gpuOn() };
   engine.postMessage({ type: "config", ...config });
   cur = fresh(); buckets = [];
   showCfg();
@@ -646,9 +650,9 @@ function second() {
     // The canvas grab split in two. On a software canvas the draw costs and the read is a memcpy; on a
     // GPU-backed one it is the other way round and the read is a stall.
     msDraw: perGrab(w.draw), msRead: perGrab(w.read),
-    // ai: Which decoder ran: the CPU pool, always (the field the apps' rows carry too), and the run's totals with the
-    // ai: page's clock in s.
-    decoder: "cpu", totals: { ...totals, sizes: { ...totals.sizes }, t: performance.now() / 1000 },
+    // ai: Which decoder ran (the field the apps' rows carry too): the CPU pool, or the GPU's once its trial passed; and
+    // ai: the run's totals with the page's clock in s.
+    decoder: eng.decoder, gpuWhy: eng.gpuWhy, totals: { ...totals, sizes: { ...totals.sizes }, t: performance.now() / 1000 },
     // LIZARD's data is in grey LEVELS, so a squeezed or clipped range loses signal at every frequency at once.
     // 41% of full range with 13% of the picture pinned at 255 is what a badly overexposed run looked like, against
     // 64% and 87% for runs that read well, so this is worth having on screen while the phone is still in hand.
@@ -1330,7 +1334,10 @@ document.addEventListener("visibilitychange", async () => { if (track && documen
 // Controls can be preset from the URL: recv.html?workers=4&res=1280x720&auto
 // ai: The folds' menus as the user last left them (localStorage, since 2026-09-29);
 // ai: the URL's presets after, so a scripted run still gets what it names. The camera's menu fills later (listCameras).
-for (const el of document.querySelectorAll(".settings select:not(#cam):not(#lock):not(#dec)")) persist(el, `recv:${el.id}`);
+for (const el of document.querySelectorAll(".settings select:not(#cam):not(#lock)")) persist(el, `recv:${el.id}`);
+// ai: GPU acceleration: greyed Off where the browser has no WebGPU; a change told to the engine at once
+if (!navigator.gpu) { $("dec").value = "cpu"; greyOut($("decRow"), true); }
+$("dec").addEventListener("change", () => { if (config) { config.gpu = gpuOn(); engine.postMessage({ type: "gpu", on: config.gpu }); } });
 // ai: Show statistics (Developer Tools, the apps'): on, the green line once a file is in and the lab line and readouts
 $("stats").addEventListener("change", () => { document.body.classList.toggle("stats", $("stats").value === "1"); showState(); });
 document.body.classList.toggle("stats", $("stats").value === "1");

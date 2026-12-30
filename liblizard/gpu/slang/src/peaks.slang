@@ -5,7 +5,7 @@
 [[vk::binding(0, 0)]] StructuredBuffer<Frame> frames;
 [[vk::binding(1, 0)]] StructuredBuffer<uint> acc;
 [[vk::binding(2, 0)]] RWStructuredBuffer<float4> vlist;
-[[vk::binding(3, 0)]] RWStructuredBuffer<uint> vcount;
+[[vk::binding(3, 0)]] RWStructuredBuffer<Atomic<uint>> vcount;
 struct P5Block { uint cap; uint gx; uint gy; uint p0; float4 modules; };
 [[vk::binding(4, 0)]] ConstantBuffer<P5Block> P;
 
@@ -48,6 +48,6 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
   uint ring = 0u;
   for (uint m = RING_COUNT; m > 0u; m--) { if (accAt(f, m - 1u, x, y, gw, gh) == v) { ring = m - 1u; } }
   uint k;
-  InterlockedAdd(vcount[f], 1u, k);
+  k = vcount[f].add(1u);
   if (k < PEAK_LIST) { vlist[f * PEAK_LIST + k] = float4((float(x) + 0.5) * float(CELL), (float(y) + 0.5) * float(CELL), float(ring), float(v)); }
 }

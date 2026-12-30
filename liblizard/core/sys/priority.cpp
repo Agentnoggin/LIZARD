@@ -13,7 +13,7 @@
 #elif defined(__APPLE__)
 #include <pthread.h>
 #include <pthread/qos.h>
-#elif !defined(__ANDROID__)
+#elif !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
 #include <dlfcn.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -32,7 +32,7 @@ bool off() {
   return e && !std::strcmp(e, "normal");
 }
 
-#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__ANDROID__)
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
 // ai: libdbus-1's calls the request needs, loaded at run time (no D-Bus headers on the build machines); DBusError's
 // ai: layout is libdbus's public struct (two strings, five one-bit flags, a pointer)
 struct DBusError { const char* name; const char* message; unsigned int flags; void* padding; };
@@ -118,8 +118,8 @@ std::string raiseProcess() {
 
 std::string raiseThread() {
   if (off()) return "";
-#if defined(_WIN32) || defined(__ANDROID__)
-  return "";
+#if defined(_WIN32) || defined(__ANDROID__) || defined(__EMSCRIPTEN__)
+  return "";   // ai: a browser's threads (Web Workers) have no priority to raise
 #elif defined(__APPLE__)
   return pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0 ? "QoS user-interactive" : "";
 #else

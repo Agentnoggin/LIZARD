@@ -8,7 +8,7 @@ static const float PI = 3.14159265;
 
 [[vk::binding(0, 0)]] StructuredBuffer<Frame> frames;
 [[vk::binding(1, 0)]] StructuredBuffer<float4> readings;
-[[vk::binding(2, 0)]] RWStructuredBuffer<uint> acc;
+[[vk::binding(2, 0)]] RWStructuredBuffer<Atomic<uint>> acc;
 struct P5Block { uint cap; uint gx; uint gy; uint p0; float4 modules; };
 [[vk::binding(3, 0)]] ConstantBuffer<P5Block> P;
 static const float CENTRE[2] = { CENTRE0, CENTRE1 };
@@ -76,7 +76,7 @@ void main(uint3 wid : SV_GroupID, uint lix : SV_GroupIndex) {
           int y = f2i(floor(cell.y));
           if (x < 0 || y < 0 || x >= gxf || y >= gyf) { continue; }
           float t = 1.0 - float(abs(q)) / float(spread + 1);
-          InterlockedAdd(acc[((f * RING_COUNT + m) * P.gy + uint(y)) * P.gx + uint(x)], f2u(float(w) * t));
+          acc[((f * RING_COUNT + m) * P.gy + uint(y)) * P.gx + uint(x)].add(f2u(float(w) * t));
         }
         GroupMemoryBarrierWithGroupSync();
       }
