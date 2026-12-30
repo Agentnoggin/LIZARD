@@ -22,6 +22,8 @@ LIB=../liblizard; OUT=$LIB/out; RESEARCH=../research
 NDK=${ANDROID_NDK_HOME:-${ANDROID_HOME:-$HOME/Android/Sdk}/ndk/27.1.12297006}
 PHONE=/data/local/tmp/lizard
 step=${1:-}; shift || true
+# ai: CMake 3.22 or later for the steps that run it, the rule liblizard/build.sh holds too (../liblizard/cmake.sh)
+case $step in gen|linux|android) . $LIB/cmake.sh ;; esac
 # ai: the phone's FFmpeg (the file camera's images and videos), made once
 ffmpeg_libs() { [ -f $LIB/build/ffmpeg/android/jniLibs/arm64-v8a/libavformat.so ] || $LIB/ffmpeg/build.sh android; }
 # ai: Slang for every module gen compiles (../liblizard/gen/gen.mjs SLANG; the kernels' source since 2026-11-24): a
