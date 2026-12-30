@@ -344,12 +344,19 @@ OB_VFN v128_t wasm_i8x16_narrow_i16x8(v128_t a, v128_t b) { return _mm_packs_epi
 OB_VFN v128_t wasm_u8x16_narrow_i16x8(v128_t a, v128_t b) { return _mm_packus_epi16(a, b); }
 OB_VFN v128_t wasm_u16x8_narrow_i32x4(v128_t a, v128_t b) { return _mm_packus_epi32(a, b); }
 OB_VFN v128_t wasm_i16x8_narrow_i32x4(v128_t a, v128_t b) { return _mm_packs_epi32(a, b); }
-// ai: Sixteen constant indices into a's bytes (0 to 15) then b's (16 to 31), by the compiler's generic shuffle (GCC
-// ai: 12 and later, and clang).
+// ai: Sixteen constant indices into a's bytes (0 to 15) then b's (16 to 31), by the compiler's generic shuffle: clang's
+// ai: and GCC's from 12 __builtin_shufflevector, GCC's before it __builtin_shuffle over a constant mask (the same
+// ai: instructions chosen).
 typedef char ob_v16qi __attribute__((__vector_size__(16)));
+#if defined(__clang__) || __GNUC__ >= 12
 #define wasm_i8x16_shuffle(a, b, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15) \
   ((__m128i)__builtin_shufflevector((ob_v16qi)(a), (ob_v16qi)(b), \
     c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15))
+#else
+#define wasm_i8x16_shuffle(a, b, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15) \
+  ((__m128i)__builtin_shuffle((ob_v16qi)(a), (ob_v16qi)(b), \
+    (ob_v16qi){c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15}))
+#endif
 // ai: Sixteen top bits to sixteen mask bits, byte 0 at bit 0.
 OB_VFN uint32_t wasm_i8x16_bitmask(v128_t a) { return (uint32_t)_mm_movemask_epi8(a); }
 
