@@ -8,8 +8,7 @@
 // ai: Every native x86-64 build is compiled for x86-64-v2 (simd.h): a processor below the level is told so before any
 // ai: of that code runs, not left to an illegal instruction; the check alone is compiled for plain x86-64.
 __attribute__((constructor(101), target("arch=x86-64"))) static void ob_need_v2(void) {
-  __builtin_cpu_init();
-  if (!__builtin_cpu_supports("x86-64-v2")) { fputs("LIZARD needs an x86-64-v2 processor (SSE4.2 and POPCNT)\n", stderr); abort(); }
+  if (ob_x86_level() < 2) { fputs("LIZARD needs an x86-64-v2 processor (SSE4.2 and POPCNT)\n", stderr); abort(); }
 }
 #endif
 

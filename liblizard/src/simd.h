@@ -206,8 +206,34 @@ OB_VFN uint32_t wasm_i8x16_bitmask(v128_t a) {
 #define OB_X86_MAX 3
 #endif
 #include <immintrin.h>
+#include <cpuid.h>
 #define OB_V3 __attribute__((target("arch=x86-64-v3")))
-static inline int ob_v3(void) { return OB_X86_MAX >= 3 && __builtin_cpu_supports("x86-64-v3"); }
+// ai: The processor's x86-64 level (1, 2 or 3) as the psABI defines v2 and v3, read from cpuid's feature bits and,
+// ai: for v3, the OS's saving of the AVX state (XGETBV); by the features rather than __builtin_cpu_supports'
+// ai: "x86-64-v2" and "x86-64-v3", which GCC has from 12 and clang from 16 alone.
+static inline int ob_x86_level(void) {
+  unsigned a, b, c, d, ec, x;
+  if (!__get_cpuid(1, &a, &b, &c, &d)) return 1;
+  const unsigned c1 = c;
+  // ai: v2: SSE3 (ecx 0), SSSE3 (9), CMPXCHG16B (13), SSE4.1 (19), SSE4.2 (20), POPCNT (23); LAHF-SAHF (0x80000001 ecx 0)
+  const unsigned v2 = 1u << 0 | 1u << 9 | 1u << 13 | 1u << 19 | 1u << 20 | 1u << 23;
+  if ((c1 & v2) != v2 || !__get_cpuid(0x80000001, &a, &b, &ec, &d) || !(ec & 1u)) return 1;
+  // ai: v3: FMA (ecx 12), MOVBE (22), OSXSAVE (27), AVX (28), F16C (29); LZCNT (0x80000001 ecx 5); the XMM and YMM
+  // ai: state enabled (XCR0 bits 1 and 2); BMI1, AVX2, BMI2 (leaf 7 ebx 3, 5, 8)
+  const unsigned v3 = 1u << 12 | 1u << 22 | 1u << 27 | 1u << 28 | 1u << 29;
+  if ((c1 & v3) != v3 || !(ec & 1u << 5)) return 2;
+  __asm__("xgetbv" : "=a"(x), "=d"(d) : "c"(0));
+  if ((x & 6u) != 6u || !__get_cpuid_count(7, 0, &a, &b, &c, &d)) return 2;
+  const unsigned v3b = 1u << 3 | 1u << 5 | 1u << 8;
+  return (b & v3b) == v3b ? 3 : 2;
+}
+// ai: whether a site takes its v3 form: the level read once (a relaxed load after; each translation unit its own copy)
+static inline int ob_v3(void) {
+  static int v;   // ai: 0 not yet read, 1 no, 2 yes
+  int k = __atomic_load_n(&v, __ATOMIC_RELAXED);
+  if (!k) { k = OB_X86_MAX >= 3 && ob_x86_level() >= 3 ? 2 : 1; __atomic_store_n(&v, k, __ATOMIC_RELAXED); }
+  return k == 2;
+}
 #endif
 
 // ai: x86-64 with SSE4.1 (and the SSSE3 and SSE2 it implies): the same wrappers over SSE's instructions. One type

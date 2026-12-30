@@ -95,7 +95,6 @@ int ldpc_init(ldpc_t *c, int rate) {
     if (!c->w4 || views_neon(c)) { ldpc_free(c); return -1; }
 #ifdef OB_LDPC_WIDE
     // ai: x86-64: wide is then the four-times kernel's form: 0 SSE4.1, 1 AVX2 where the processor has it
-    __builtin_cpu_init();
     c->wide = ob_v3();
 #endif
   }
