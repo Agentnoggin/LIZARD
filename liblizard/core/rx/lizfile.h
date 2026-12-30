@@ -115,6 +115,8 @@ bool unpack(const std::string& path, const std::string& dir, std::string& why, b
 // ai: w x h grey bytes (rows `stride` apart) as an 8-bit grey PNG at path (its deflate stored, not compressed: a frame
 // ai: of a code is noise to a compressor); false with why
 bool writePng(const std::string& path, const uint8_t* px, uint32_t w, uint32_t h, uint32_t stride, std::string& why);
+// ai: the same PNG's bytes, in memory (lizard_mcp's images)
+std::string pngOf(const uint8_t* px, uint32_t w, uint32_t h, uint32_t stride);
 int64_t pack(const std::string& dir, const std::string& path, std::string& why);
 
 // ai: A .lizard to read a frame at a time. One thread at a time.

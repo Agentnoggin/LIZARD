@@ -6,6 +6,7 @@
 /replays
 /dataset
 /.vscode/
+/.mcp.json
 CLAUDE.md
 
 # Build outputs: each part's build makes them again (README.md, Building); every folder named build is one

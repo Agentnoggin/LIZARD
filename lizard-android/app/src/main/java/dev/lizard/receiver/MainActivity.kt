@@ -194,6 +194,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // ai: the control channel where debug.lizard.control asks (lizard-ui Control.kt, AndroidControl): off otherwise
+        dev.lizard.ui.Control.portOf(Native.prop("debug.lizard.control"))?.let { port -> dev.lizard.ui.Control.start(AndroidControl(this), port) { Log.i(TAG, it) } }
         // ai: dark status-bar icons on the white screen whatever the system's theme
         enableEdgeToEdge(SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
             SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT))

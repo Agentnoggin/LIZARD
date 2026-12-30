@@ -188,5 +188,21 @@ some of the decoder variants, chosen among as an install's are.
   `liz_sender_play(path)` (a sender of a stream's frames; `liz_sender_configure` takes its format, `format` may be
   NULL), `liz_sender_stream` (its meta.json), `liz_lizard_kind(path)` (`LIZ_LIZARD_REPLAY` or `LIZ_LIZARD_STREAM`),
   `liz_sender_export(s, path, frames, level, progress, user)` (frames 0: 2.5 cycles).
+- `api/tools/mcp.cpp`, `lizard_mcp` (`-DLIZ_MCP=OFF` leaves it out): the C API as a Model Context Protocol server,
+  JSON-RPC 2.0 a message a line on stdin and stdout (protocol versions 2025-06-18, 2025-03-26, 2024-11-05; `initialize`,
+  `ping`, `tools/list`, `tools/call`), the library in its own process, nothing listening on a port. Its tools, each over
+  layers 1 to 5 alone: `lizard_info`, `lizard_format` (a version and ring's geometry and tiers), `lizard_pick`,
+  `lizard_paint` (a frame to PNG or PGM, its picture returned), `lizard_decode` (a picture or a `.lizard` frame through
+  `liz_decode`, the test stream judged), `lizard_roundtrip` (a file or the test stream sent, painted, noised, dropped and
+  received in memory, the root compared); the receive session (`cameras`, `session_open`, `_start`, `_stop`, `_set`,
+  `_reconfigure`, `_settings`, `_stats`, `_camera`, `_preview`, `_log`, `_forget`, `_close`, `files`); the sender
+  (`sender_new`, `_configure`, `_take`, `_stats`, `_export`, `_close`); a running app through its control channel
+  (`app_connect`, `app_state`, `app_go`, `app_set`, `app_press`, `app_stats`, `app_shot`, `app_files`: the desktop app
+  started with `LIZARD_CONTROL=1`, the Android app after `adb shell setprop debug.lizard.control 1`, `app_connect` with
+  `adb` true forwarding its port; one JSON object a line on 127.0.0.1:47240, the screens' own settings and buttons, the
+  channel `lizard-ui/src/commonMain/kotlin/dev/lizard/ui/Control.kt`). A failure is a result with `isError`, its text the
+  library's error. `lizard_mcp [--assets DIR] [--data DIR] [--cache DIR]` (`LIZARD_ASSETS`, `LIZARD_DATA`; `--cache` the GPU's pipeline cache, none unless given): the assets `out/` of the
+  tree it was built in where that holds a setup, the data folder (the session's store and kept files) the user's cache
+  folder's `lizard-mcp`. A client starts it as a stdio server, e.g. `{"command": "liblizard/build-native/linux/lizard_mcp"}`.
 - `bindings/wasm/test/`, `bindings/kotlin/lizard/src/test/`: the same round trips through each binding (the Kotlin one's
   `Session` too). The session with cameras is checked by `lizard-desktop`'s `cam_check` and `lizard_receive`.

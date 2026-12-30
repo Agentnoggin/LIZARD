@@ -289,6 +289,11 @@ class SendState(private val a: MainActivity) {
     private var configured = 0          // ai: the room the sender was last configured for
     private var due = 0L
     private var lastStats = 0L
+    // ai: the stats as the native side wrote them, the last second's (the control channel's, lizard-ui Control.kt)
+    var senderRaw = ""
+        private set
+    var postRaw = ""
+        private set
     private var vsynced = false         // ai: this send's frames posted for their vsync (Android 13 on, unless refused: toWindowQueue)
     var refused by mutableStateOf("")   // ai: why the vsync present was refused in this send, for the lab line ("" none)
     private var assets = ""             // ai: the generated tree (Assets.ensure), the GPU painter's kernels and tables
@@ -448,7 +453,7 @@ class SendState(private val a: MainActivity) {
         brightness = if (b <= 0) 0 else b.coerceAtMost(100)
         if (phase == Phase.On) a.window.let { w -> w.attributes = w.attributes.apply { screenBrightness = brightnessOverride } }
     }
-    // ai: what the code offers at most, KB/s: blocks a frame x 460 B x pictures a second x the share of blocks new in a
+    // ai: what the code offers at most, KB/s: blocks a frame x 364 B x pictures a second x the share of blocks new in a
     // ai: frame (Refresh's repeats carry none: the stats' fresh, 1 before them); null before the first configure
     val capacityKBs get() = if (picked > 0) codes * (if (stats.blocks > 0) stats.blocks else Native.blocksFor(picked)) * Ladder.PAYLOAD.toDouble() * rate * stats.fresh / 1000 else null
     fun choosePainter(p: String) { painter = p; prefs.edit().putString("sendPainter", p).apply(); if (phase == Phase.On) reconfigure() }
@@ -722,8 +727,10 @@ class SendState(private val a: MainActivity) {
         if (t - lastStats <= 1_000_000_000L) return
         lastStats = t
         runCatching {
-            val j = JSONObject(Native.txStats(h))
-            val p = if (vsynced) JSONObject(Native.txPostStats(h)) else null
+            senderRaw = Native.txStats(h)
+            postRaw = if (vsynced) Native.txPostStats(h) else ""
+            val j = JSONObject(senderRaw)
+            val p = if (vsynced) JSONObject(postRaw) else null
             val held = p?.optJSONObject("held")?.let { o -> o.keys().asSequence().sortedBy { it.toIntOrNull() ?: 0 }.joinToString(", ") { "$it: ${o.opt(it)}" } }.orEmpty()
             stats = Stats(j.optString("label"), j.optDouble("shownFps"), j.optDouble("offeredKBs"), j.optDouble("paintMs"), j.optDouble("pass", 0.0),
                 j.optString("painter"), j.optString("gpuWhy"),

@@ -74,6 +74,8 @@ fun main(args: Array<String>) {
         Instance.serve { files, b -> EventQueue.invokeLater { app.handIn(files, b) } }
         openFiles { files -> EventQueue.invokeLater { app.handIn(files, false) } }
     }
+    // ai: the control channel where asked (lizard-ui Control.kt): off unless LIZARD_CONTROL names it
+    dev.lizard.ui.Control.portOf(System.getenv("LIZARD_CONTROL"))?.let { port -> dev.lizard.ui.Control.start(DesktopControl(app), port) { System.err.println(it) } }
     application { LizardWindow(app, sendTest, recvTest) }
 }
 

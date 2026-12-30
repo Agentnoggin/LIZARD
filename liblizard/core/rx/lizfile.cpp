@@ -361,7 +361,7 @@ int64_t Writer::finish(const std::string& meta, const std::string& stats, std::s
   return n;
 }
 
-bool writePng(const std::string& path, const uint8_t* px, uint32_t w, uint32_t h, uint32_t stride, std::string& why) {
+std::string pngOf(const uint8_t* px, uint32_t w, uint32_t h, uint32_t stride) {
   // ai: signature, IHDR (8-bit grey), IDAT (a zlib stream of stored deflate blocks: each row a filter byte 0 and its
   // ai: bytes; Adler-32 at the end), IEND; each chunk's CRC-32 ZIP's (the same polynomial)
   std::string png("\x89PNG\r\n\x1a\n", 8);
@@ -391,6 +391,11 @@ bool writePng(const std::string& path, const uint8_t* px, uint32_t w, uint32_t h
   be32(z, (b << 16) | a);
   chunk("IDAT", z);
   chunk("IEND", "");
+  return png;
+}
+
+bool writePng(const std::string& path, const uint8_t* px, uint32_t w, uint32_t h, uint32_t stride, std::string& why) {
+  const std::string png = pngOf(px, w, h, stride);
   std::ofstream o(fs::u8path(path), std::ios::binary | std::ios::trunc);
   o.write(png.data(), std::streamsize(png.size()));
   if (!o) { why = "write " + path + ": " + std::strerror(errno); return false; }

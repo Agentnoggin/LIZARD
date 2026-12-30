@@ -257,6 +257,18 @@ if(LIZ_GPU AND NOT EMSCRIPTEN AND NOT ANDROID)
   endif()
 endif()
 
+# ai: lizard_mcp (2026-12-29, api/tools/mcp.cpp): LIZARD as a Model Context Protocol server over stdio, on the C API
+# ai: alone (an agent drives the library as an app does); the .lizard reader and the PNG writer from the core's static
+# ai: target, the vendored JSON. Installed beside the library (a developer's), in no app's package.
+option(LIZ_MCP "lizard_mcp, the MCP server over the C API" ON)
+if(LIZ_MCP AND NOT EMSCRIPTEN AND TARGET lizard_replay)
+  add_executable(lizard_mcp api/tools/mcp.cpp)
+  target_link_libraries(lizard_mcp PRIVATE lizard lizard_replay)
+  target_include_directories(lizard_mcp SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/core/third_party)
+  target_compile_definitions(lizard_mcp PRIVATE LIZ_ASSETS="${CMAKE_CURRENT_SOURCE_DIR}/out")
+  install(TARGETS lizard_mcp RUNTIME DESTINATION bin)
+endif()
+
 if(LIZ_TESTS AND NOT EMSCRIPTEN)
   enable_testing()
   add_executable(lizard_roundtrip api/tests/roundtrip.c)
