@@ -47,24 +47,31 @@ select{appearance:none;-webkit-appearance:none;padding-right:42px;background-rep
   background-size:18px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23666' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E")}
 select:focus-visible,input:focus-visible{outline:none;border-color:var(--fg)}
 /* ai: Sliders as the apps draw them (lizard-ui Parts.kt Bar, 2026-11-06): a 6 px track with round ends on the hairline's
-   grey, filled in the foreground's colour up to a 20 px round thumb, the fill ending at the thumb's centre (ui.mjs
+   grey, filled in the foreground's colour up to a 20 px round thumb, the fill ending at the thumb's centre (controls.js
    slider sets --f, the value's fraction); the full width of their box, 48 px tall, none of the fields' padding or fill */
 input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:48px;min-height:0;padding:0;margin:0;background:transparent;border:0;--f:0}
-input[type=range]::-webkit-slider-runnable-track{height:6px;border-radius:3px;background:linear-gradient(to right,var(--fg) calc(10px + (100% - 20px) * var(--f)),var(--line) 0)}
+/* The track extends between the thumb centres, with a 3px cap at each end. */
+input[type=range]{
+  background:radial-gradient(circle,var(--fg) 2.5px,transparent 3px) left 7px center/6px 6px,
+    radial-gradient(circle,var(--line) 2.5px,transparent 3px) right 7px center/6px 6px,
+    linear-gradient(to right,var(--fg) calc(100% * var(--f)),var(--line) 0) center/calc(100% - 20px) 6px;
+  background-repeat:no-repeat}
+input[type=range]::-webkit-slider-runnable-track{height:6px;background:transparent}
 input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;margin-top:-7px;border:0;border-radius:50%;background:var(--fg)}
-input[type=range]::-moz-range-track{height:6px;border-radius:3px;background:var(--line)}
-input[type=range]::-moz-range-progress{height:6px;border-radius:3px;background:var(--fg)}
+input[type=range]::-moz-range-track{height:6px;background:transparent}
+input[type=range]::-moz-range-progress{background:transparent}
 input[type=range]::-moz-range-thumb{width:20px;height:20px;border:0;border-radius:50%;background:var(--fg)}
+.blocks input[type=range]{padding-inline:0}
 input[type=range]:disabled{opacity:.38}
 select:disabled,input:disabled{color:rgba(17,17,17,.38)}
 @media (pointer:fine),(pointer:none){select,input:not([type=range]){min-height:40px}}
 /* ai: A choice among a few as the apps' chips (lizard-ui Parts.kt Chip and Chips, 2026-11-10; the rule: a few fixed
    choices chips, a spectrum a slider, a menu the last resort): a row that wraps, 8 px apart; each 36 px tall, 8 px
    corners, 14 px in from its ends, 15 px text on the soft fill; the chosen one solid, its label semibold; one not
-   available at 38% ink. Its <select data-chips> stays the value and is not drawn (ui.mjs chips). */
+   available at 38% ink. Its <select data-chips> stays the value and is not drawn (controls.js chips). */
 select[data-chips]{display:none}
 .chips{display:flex;flex-wrap:wrap;gap:8px}
-.chip{font:inherit;font-size:15px;line-height:20px;font-weight:400;color:var(--fg);background:var(--soft);border:0;border-radius:8px;
+.chip{min-width:0;overflow-wrap:anywhere;font:inherit;font-size:15px;line-height:20px;font-weight:400;color:var(--fg);background:var(--soft);border:0;border-radius:8px;
   min-height:36px;padding:0 14px;margin:0;cursor:pointer}
 .chip.on{background:var(--fg);color:var(--bg);font-weight:600}
 .chip:disabled{color:rgba(17,17,17,.38);cursor:default}.chip.on:disabled{color:var(--bg);background:#a5a5a5}
@@ -82,7 +89,7 @@ label.greyed,details.dev label.greyed,.settings label.greyed,.blocks.greyed .row
 .lab,pre.readout{font:13px/1.45 "JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--muted);background:var(--card);
   border-radius:8px;padding:8px 12px;margin:8px 0;white-space:pre-wrap;word-break:break-word}
 pre.readout{font-size:12px;color:var(--fg)}
-.lab:empty,pre.readout:empty{display:none}
+.lab:empty,pre.readout:empty,body.receiver:not(.stats) #logs :is(.lab,pre.readout){display:none}
 .why{font-weight:600;margin:4px 0}
 .good{color:var(--good)}
 .bad{color:var(--bad)}
@@ -109,56 +116,82 @@ pre.readout{font-size:12px;color:var(--fg)}
 .bar .grow{flex:1 1 auto}
 .bar>.icon:last-child{margin-right:-12px}
 @media (pointer:fine),(pointer:none){.bar .back{margin-left:-8px}.bar>.icon:last-child{margin-right:-8px}}
-/* ai: The tool pages' sidebar collapser (2026-10-02): an icon at the bar's end in landscape, where the controls are a
-   column beside the code or the camera;
-   collapsed (body.collapsed, ui.mjs collapser), the column is a 56 px rail holding it alone, its chevrons turned, and
-   the page's own room the rest (each page sizes its column by --side). Portrait stacks the controls: no button.
-   Since 2026-11-01 by the pointer: a phone's (coarse) the collapser alone, no edge and no switch in the column's bar;
-   anything else (a mouse's fine pointer, or none) no collapser in the open column's bar, the column's edge an editor's
-   sash (ui.mjs sideResizer); the rail's expander on both. */
-/* ai: the default column 20rem, or the page's floor where that is wider (ui.mjs sideResizer sets --side-floor: the
-   sender's row with a 17 px Windows scrollbar beside it needs more than 20rem) */
-:root{--side:max(20rem,var(--side-floor,0px))}
-.side-edge{display:none}
-.bar .collapse{display:none}
+/* Send and Receive use the same column. On a phone in portrait the picture
+   precedes the controls. In fullscreen the column overlays the picture. */
+:root{--side:320px;--target:48px}
+@media (pointer:fine),(pointer:none){:root{--target:40px}}
+.tool #stage{display:flex;flex-direction:column}
+#col{display:contents}
+#col .bar{padding:0 16px}
+#pane{order:1;padding:12px 16px 24px}
+#settings{margin-top:16px}
+#errTitle{margin:0 0 8px;font-size:17px;font-weight:500}
+#errBody{color:var(--muted);overflow-wrap:anywhere}
+.actions{display:flex;gap:8px;justify-content:flex-end}
+.actions button{width:var(--target);height:var(--target);padding:0;border-radius:50%}
+.actions svg.i{width:22px;height:22px}
+#go:not(.playing) .pause,#go.playing .play,body.full .maximize,body:not(.full) .minimize{display:none}
+.home-row{display:none;justify-content:space-between;align-items:center;min-height:57px;border-top:1px solid var(--line);
+  font-weight:400;text-decoration:none}
+.home-row svg.i{width:20px;height:20px;color:var(--muted)}
+.side-edge,.bar .collapse{display:none}
 @media (orientation:landscape){
-  /* ai: the tool pages' way Home is the rail's last square in landscape, not the bar (2026-10-05): expanding the column
-     put the bar's back arrow where the expand button had been, and a second tap left the page */
-  .bar .back{display:none}
-  .bar .back+h1{margin-left:0}
-  body.collapsed{--side:56px}
-  body.collapsed .bar{padding:0;justify-content:center}
-  body.collapsed .bar>:not(.collapse){display:none}
-  body.collapsed .bar>.collapse{margin:0}
-  body.collapsed .collapse svg{transform:rotate(180deg)}
+  .tool #stage{display:grid;grid-template-columns:calc(var(--side) + 1px) minmax(0,1fr);grid-template-rows:minmax(0,1fr);height:100vh;height:100dvh}
+  .sender:not(.full) main{margin-left:20px}
+  body.collapsed:not(.full){--side:56px}
+  body.collapsed:not(.full) #pane{display:none}
   body.resizing{cursor:col-resize;user-select:none}
-  body.collapsed .rail{display:flex;flex:1 1 auto}
 }
 @media (orientation:landscape) and (pointer:coarse){
   .bar .collapse{display:flex}
   .bar #swap{display:none}
 }
 @media (orientation:landscape) and (pointer:fine),(orientation:landscape) and (pointer:none){
-  /* ai: the column's edge, dragged (ui.mjs sideResizer, 2026-10-05), the rail's too: since 2026-11-06 the apps' (lizard-ui
-     Column.kt SideEdge), a strip from the hairline 20 px over the main area's side; under the pointer for 300 ms (.lit,
-     ui.mjs sideResizer), and while dragged (body.resizing), the hairline grows to a line 4 px wide in a pressed button's grey (--pressed, the
-     apps' Pressed), widening into the main area's side, over 120 ms */
-  .side-edge{display:block;position:fixed;top:0;bottom:0;left:calc(var(--side) - 1px);width:21px;cursor:col-resize;z-index:5;touch-action:none}
+  .side-edge{display:block;position:fixed;top:0;bottom:0;left:var(--side);width:21px;cursor:col-resize;z-index:5;touch-action:none}
   .side-edge::before{content:"";position:absolute;left:0;top:0;bottom:0;width:1px;background:var(--line);transition:width .12s,background-color .12s}
   .side-edge.lit::before,body.resizing .side-edge::before{width:4px;background:var(--pressed)}
-  /* ai: the column's scrollbar (send's #pane, recv's #side) out of sight while the edge's bar shows, lit or dragged, so
-     the two are never side by side (2026-11-06): transparent, its room kept, so nothing moves */
-  body.edge-lit :is(#pane,#side),body.resizing :is(#pane,#side){scrollbar-color:transparent transparent}
-  body.full .side-edge{display:none}
-  body.collapsed .bar .collapse{display:flex}
+  body.edge-lit #pane,body.resizing #pane{scrollbar-color:transparent transparent}
 }
-/* ai: The collapsed rail's squares (2026-10-02): 56 px each under
-   the bar's button; a stop that turns to play (.off), a figure over its unit (.rate), the receiver's green tick (.done). */
+@media (orientation:landscape){
+  #col{display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--line)}
+  #col .bar{padding:0;margin:0 12px;min-height:57px}
+  #col .back{display:none}
+  #col h1{margin:0}
+  #swap,#resetShares{font-weight:500}
+  #col #swap:last-of-type{margin-right:calc((24px - var(--target)) / 2)}
+  #pane{min-height:0;overflow-y:auto;flex:1;padding:12px 0 24px 12px;scrollbar-width:thin;scrollbar-color:transparent transparent}
+  #pane:is(:hover,:focus-within){scrollbar-color:#ccc transparent}
+  /* Leave the scrollbar in the outer gutter so opening panels never moves the controls. */
+  #pane>:is(#side,#settings){width:min(100%,calc(var(--side) - 24px))}
+  .home-row{display:flex}
+  body.collapsed:not(.full) #col .bar{margin:0;justify-content:center}
+  body.collapsed:not(.full) .bar>:not(.collapse){display:none}
+  body.collapsed:not(.full) .bar .collapse{display:flex;margin:0}
+  body.collapsed:not(.full) .collapse svg{transform:rotate(180deg)}
+  body.collapsed:not(.full) .rail{display:flex;flex:1;overflow-y:auto;scrollbar-width:none}
+}
+body.full{overflow:hidden}
+body.full #stage{display:block;height:100dvh}
+body.full main{height:100%;margin:0}
+body.full #col{display:none;position:fixed;inset:0 auto 0 0;z-index:4;background:var(--bg);width:min(100%,calc(var(--side) + 1px));border-right:1px solid var(--line)}
+body.full .side-edge{display:none}
+body.full:is(.over,.strip) #col{display:flex;flex-direction:column}
+body.full #col .bar{padding:0;margin:0 12px;min-height:57px}
+body.full #col .collapse,body.full .home-row{display:flex}
+body.full #col .back{display:none}
+body.full #col #swap{margin:0}
+body.full #pane{overflow-y:auto}
+@media (orientation:portrait){body.full #pane{padding-inline:12px}}
+body.strip #col{width:57px}
+body.strip #col .bar{margin:0;justify-content:center}
+body.strip #col .collapse{margin:0;transform:rotate(180deg)}
+body.strip .bar>:not(.collapse),body.strip #pane{display:none}
+body.strip .rail{display:flex;flex:1}
 .rail{display:none;flex-direction:column;align-items:center}
 .rail>*{width:56px;height:56px;flex:none;display:flex;flex-direction:column;align-items:center;justify-content:center;margin:0;padding:0}
 .rail>[hidden]{display:none}
-.rail .rate{font-size:13px;line-height:1.2;font-weight:600;color:var(--fg);font-variant-numeric:tabular-nums}
-.rail .rate small{font-size:11px;font-weight:400;color:var(--muted)}
+.rail .rate{font-size:15px;line-height:1.2;font-weight:600;color:var(--fg);font-variant-numeric:tabular-nums}
+.rail .rate small{font-size:12px;font-weight:500;color:var(--muted)}
 .rail .done{color:var(--good)}
 .rail .rate .spin{width:18px;height:18px;margin-bottom:3px;border:2px solid var(--line);border-top-color:var(--fg);border-radius:50%;animation:dt-spin .8s linear infinite}
 @media (prefers-reduced-motion:reduce){.rail .rate .spin{animation:none}}
@@ -198,11 +231,20 @@ a.item{text-decoration:none}
    the name with its stem cut and its ending kept, the size, an x at its corner). The tiles share one row across the
    width, always; the items are a grid stretched across it, 104 px the narrowest before one folds to the next row, a
    short last row keeping the columns' width (auto-fill). */
+#pick,#done{display:flex;flex-direction:column;gap:16px;width:min(576px,100%);margin:0 auto;min-height:0}
+#pick{max-height:calc(100% - 32px)}
+.sender #pick{width:min(576px,calc(100% - 32px))}
+@media (orientation:landscape){.receiver :is(#pick,#done){width:min(576px,calc(100% - 32px))}}
+#sel{display:flex;flex-direction:column;min-height:0}
+#pickList{min-height:0;overflow-y:auto}
+#pickList:empty{height:104px}
+#selSum{font-size:14px}
+#selSum .tot{font-weight:400;color:var(--muted)}
 .tiles{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:12px}
 .tile{flex-direction:column;gap:8px;width:100%;height:104px;padding:0;border-radius:12px;font-weight:500}
 .tile svg.i{width:32px;height:32px}
 .sel{padding:4px 12px 12px;border-radius:12px;background:var(--card)}
-.sel>.head{display:flex;align-items:center;gap:8px;min-height:40px;padding-left:4px}
+.sel>.head{display:flex;align-items:center;gap:8px;min-height:48px;padding-left:4px}
 .sel>.head>span{flex:1 1 auto;min-width:0;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .items{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:8px;margin:4px 0 0;padding:0;list-style:none}
 .itile{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-width:0;
@@ -241,9 +283,9 @@ a.item{text-decoration:none}
 
 /* ai: the tool pages' folds (details.dev: the settings by topic since 2026-11-12, one Settings fold before, and Developer
    Tools; the Developer panel until 2026-10-01, Advanced until 2026-10-03): the switches and readouts, closed unless
-   opened (ui.mjs remember keeps each); its summary a row with a chevron that turns. */
+   opened (controls.js remember keeps each); its summary a row with a chevron that turns. */
 details.dev{border-top:1px solid var(--line);margin-top:0}
-details.dev>summary{list-style:none;display:flex;align-items:center;min-height:56px;cursor:pointer;font-weight:500;user-select:none}
+details.dev>summary{list-style:none;display:flex;align-items:center;min-height:56px;cursor:pointer;font-weight:400;user-select:none}
 details.dev>summary::-webkit-details-marker{display:none}
 /* ai: the apps' chevron (lizard-ui Parts.kt Fold): Feather's, 24 px, muted, turned over while open */
 details.dev>summary::after{content:"";flex:none;margin-left:auto;width:24px;height:24px;
@@ -254,10 +296,10 @@ details.dev>summary+*,details.dev>summary+.grid>label:first-child{margin-top:0}
 /* ai: a fold's fields, one rhythm (2026-10-02): a label 4 px over its control,
    16 px between fields whatever the control (a menu, a slider); no group headings inside a fold (the folds by topic,
    2026-11-12) */
-details.dev .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,14rem),1fr));gap:16px;margin:4px 0 16px}
+details.dev .grid{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;margin:0 0 16px}
 /* ai: a field's title as the apps' (lizard-ui Parts.kt Field, 2026-11-06): 14 px semibold, muted, in a 36 px row, 4 px
    over its control */
-details.dev label{display:grid;grid-template-rows:minmax(36px,auto) auto;align-items:center;gap:4px;font-size:14px;font-weight:600;color:var(--muted);margin:0}
+details.dev label{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(36px,auto) auto;align-items:center;gap:4px;font-size:14px;font-weight:600;color:var(--muted);margin:0}
 /* ai: the sender's blocks a frame (2026-10-01): a slider (its first step auto since 2026-10-05, an auto box beside it
    before), the count and what it holds above */
 .blocks{display:flex;flex-direction:column;gap:4px;margin:0}.blocks .row{display:flex;align-items:center;gap:12px;justify-content:space-between;min-height:36px}
@@ -265,6 +307,29 @@ details.dev label{display:grid;grid-template-rows:minmax(36px,auto) auto;align-i
 .blocks .row>span{font-size:14px;color:var(--muted)}.blocks .row>span:first-child{font-weight:600}
 .item .s:empty{display:none}
 #blocksOut,#fpsOut{color:var(--muted);font-variant-numeric:tabular-nums}
+/* Band.kt uses the same six equal columns for counts, shares and delays. */
+.rates,.rate-labels{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));text-align:center;font-variant-numeric:tabular-nums}
+.rate-labels{font-size:15px;line-height:18px;font-weight:600;color:var(--muted);row-gap:6px}
+.rate-labels .modulation{grid-column:span 2;font-size:12px;line-height:15px;margin:0 2px}
+.rate-labels .modulation+.modulation{grid-column:span 4}
+.modulation::after{content:"";display:block;height:6px;border:1px solid currentColor;border-bottom:0}
+#counts{margin-top:4px;border-radius:4px;overflow:hidden}
+#counts span{display:grid;place-items:center;height:44px;background:rgb(17 17 17 / var(--ink));font-size:14px;font-weight:600}
+#counts span+span{border-left:2px solid white}
+#counts span:nth-child(-n+3){color:white}
+#counts span:nth-child(n+4){font-weight:500}
+#counts span.zero{color:rgb(17 17 17 / .38)}
+#counts span.zero:nth-child(-n+3){color:rgb(255 255 255 / .38)}
+#shares{margin-top:2px}
+.rates .box{position:relative;gap:0;font-weight:400;color:var(--fg);min-width:0;margin:4px 2px 0;height:24px;display:flex;justify-content:center;align-items:center;font-size:11px}
+.rates .box::before{content:"";position:absolute;inset:50% 0 auto;height:24px;transform:translateY(-50%);border-radius:8px;background:var(--soft)}
+.rates .box:focus-within::before{outline:1px solid var(--fg)}
+.rates .box input{position:relative;min-height:0;height:100%;text-align:center;font:inherit;padding:0;border:0;background:transparent;outline:0}
+#shares input{width:calc(var(--digits) * 1ch + 2px)}
+#shares .box::after{position:relative;content:"%";color:var(--muted)}
+@media (pointer:coarse){.rates .box{height:48px}}
+.band-total{margin-top:4px;min-height:48px;justify-content:space-between;font-size:14px;font-variant-numeric:tabular-nums;color:var(--muted)}
+#blocksTotal.invalid{color:var(--bad)}
 /* ai: About, a fold (2026-11-06, the apps' AboutFold): closed until opened and not kept, its text in paragraphs 10 px
    apart (ui.mjs about): the build line muted, the license, the design it is based on, the credits a line a license */
 .about-text{display:flex;flex-direction:column;gap:10px;margin:0 0 16px;font-size:14px;line-height:20px}

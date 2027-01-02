@@ -120,6 +120,8 @@ struct lizw_rx {
   std::atomic<bool> woken{false};   // ai: a wake posted to the engine's thread and not yet answered by a take
   std::atomic<int> inflight{0};     // ai: frames offered and not yet answered: a worker is idle while fewer than the pool's size
   std::string json, store;
+  bool smart = true;
+  int batch = 32;
   std::vector<uint8_t> luma;        // ai: lizw_rx_luma's
   std::unique_ptr<Receiver> gpu;    // ai: the GPU decoder (lizw_rx_gpu), stepped on the engine's thread
   std::string gpuWhy;               // ai: why it decodes nothing (its trial refused, the device lost), once it does not
@@ -237,6 +239,20 @@ EMSCRIPTEN_KEEPALIVE int lizw_rx_res(void) { return RES; }
 // ai: the GPU receiver holds at most; core/rx/receiver.cpp)
 EMSCRIPTEN_KEEPALIVE int lizw_rx_size(lizw_rx* r) { return r->onGpu() ? 64 : r->pool->size(); }
 EMSCRIPTEN_KEEPALIVE int lizw_rx_ceiling(lizw_rx* r) { return r->pool->ceiling(); }
+// The CPU workers switch between frames. The stepped GPU receiver reads
+// Smart decoding at creation and can change its batch cap while running.
+EMSCRIPTEN_KEEPALIVE void lizw_rx_smart(lizw_rx* r, int on) {
+  r->smart = on != 0;
+  r->pool->smartDecoding(r->smart);
+}
+EMSCRIPTEN_KEEPALIVE void lizw_rx_batch(lizw_rx* r, int n) {
+  r->batch = n;
+  if (r->gpu) r->gpu->batchCap(n);
+}
+EMSCRIPTEN_KEEPALIVE void lizw_rx_limit(lizw_rx* r, int gb) {
+  r->xfer->allowAsync(uint64_t(gb) * 1000000000ULL, 0);
+}
+
 // ai: the pool's policy (cpu/pool.h): a frame lost to busy decoders (repeatShare: the last second's decoded frames that
 // ai: carried nothing new), and a second passed with busySkips frames so lost
 EMSCRIPTEN_KEEPALIVE void lizw_rx_lost(lizw_rx* r, double repeatShare) { r->pool->lost(repeatShare); }
@@ -263,6 +279,7 @@ EMSCRIPTEN_KEEPALIVE const char* lizw_rx_progress(lizw_rx* r, int perSb) {
        ",\"bytesIn\":" + std::to_string(p.bytesIn) + ",\"descs\":" + std::to_string(p.descs) + ",\"descsRefused\":" + std::to_string(p.descsRefused) +
        ",\"failed\":" + (p.failed ? "true" : "false") + ",\"error\":" + jstr(p.error) + ",\"queued\":" + std::to_string(p.queued) + ",\"lost\":" + std::to_string(p.lost) +
        ",\"store\":\"" + (r->store.empty() ? "memory" : "opfs") + "\"";
+  if (!p.refusal.empty()) j += ",\"refusal\":" + jstr(p.refusal) + ",\"limit\":" + std::to_string(p.limit);
   if (perSb) {
     j += ",\"per\":[";
     for (size_t k = 0; k < p.per.size(); k++) j += (k ? "," : "") + std::to_string(p.per[k]);
@@ -397,6 +414,7 @@ EMSCRIPTEN_KEEPALIVE int lizw_rx_gpu(lizw_rx* r) {
   if (treeFiles.empty()) { r->gpuWhy = "no GPU tree"; return -1; }
   ReceiverConfig c;
   c.decoder = "gpu";
+  c.smart = r->smart;
   c.stepped = true;
   c.readAssets = readTree;
   c.log = [](const std::string& line) { emscripten_console_log(("gpu: " + line).c_str()); };
@@ -415,6 +433,7 @@ EMSCRIPTEN_KEEPALIVE int lizw_rx_gpu(lizw_rx* r) {
   };
   try {
     r->gpu = Receiver::create(c, [](uint64_t) {}, r->xfer);
+    r->gpu->batchCap(r->batch);
   } catch (const std::exception& e) {
     r->gpu.reset();
     r->gpuWhy = e.what();

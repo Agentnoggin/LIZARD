@@ -116,7 +116,7 @@ void CpuPool::tick(int busySkips) {
 
 void CpuPool::run(Worker* w) {
   cpu_dec_t* dec = cpu_dec_new(nmax_);
-  if (dec && !smart_) cpu_dec_classic(dec, 1);
+  bool smart = true;
   std::vector<uint8_t> blocks, ok;
   int bb = 0;
   if (dec) {
@@ -130,6 +130,9 @@ void CpuPool::run(Worker* w) {
     w->cv.wait(l, [&] { return stop_ || w->go; });
     if (stop_) break;
     w->go = false;
+    // Read the setting with the job, including for a worker returning from idle.
+    // Each decoder is private to its worker and changes only between frames.
+    if (smart != smart_) { smart = smart_; cpu_dec_classic(dec, !smart); }
     l.unlock();
     CpuFrameOut out;
     out.tag = w->tag; out.at = w->at; out.blockBytes = bb;

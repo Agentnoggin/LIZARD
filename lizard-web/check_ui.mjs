@@ -45,7 +45,7 @@ const BASE = `http://localhost:${PORT}/${DIR}/recv.html`, SEND = `http://localho
 const DT = `(() => { const el = document.getElementById("dt"); if (!el || el.hidden) return null; const rows = {}; for (const r of el.querySelectorAll(".dt-row")) rows[r.dataset.k] = r.lastElementChild.textContent; const m = el.querySelector(".meter>span"); return { name: el.querySelector(".nm")?.textContent ?? "", end: el.querySelector(".pc")?.textContent ?? "", spin: !!el.querySelector(".spin"), frac: m ? parseFloat(m.style.width) / 100 : null, ghost: el.classList.contains("ghost"), rows }; })()`;
 // ai: the settings' folds by topic (2026-11-12; one Settings fold, #dev, before), each kept as <page>:<id>; FOLDS_AT
 // ai: each fold of the column as "<id> <title>: <its controls' ids>", and any group heading left inside one
-const SEND_FOLDS = ["foldRefresh", "foldCode", "foldPerf"], RECV_FOLDS = ["foldCamera", "foldPerf"];
+const SEND_FOLDS = ["foldControl", "foldRefresh", "foldCode", "foldPerf"], RECV_FOLDS = ["foldCamera", "foldPerf"];
 // ai: (open: one state for every fold, or a state a fold)
 const statesOf = (ids, open) => ids.map((_, i) => (Array.isArray(open) ? open[i] : open));
 const foldsOpen = (ids) => `${JSON.stringify(ids)}.map((id) => document.getElementById(id).open)`;
@@ -54,7 +54,7 @@ const foldsKept = (page, ids, open) => statesOf(ids, open).map((o, i) => `localS
 const FOLDS_AT = `[...document.querySelectorAll(".settings>details")].map((d) => d.id + " " + d.querySelector("summary").textContent + ": " + [...d.querySelectorAll("select, input")].map((e) => e.id).join(" ")).join(" | ") + (document.querySelector(".settings fieldset, .settings legend") ? " + a group heading" : "")`;
 const scratch = mkdtempSync(join(tmpdir(), "lizard-ui-"));
 mkdirSync(OUT, { recursive: true });
-const server = spawn("node", [at("./server.mjs")], { env: { ...process.env, RIG_HTTP: PORT, RIG_HTTPS: PORT + 363 }, stdio: "ignore" });
+const server = spawn("node", [at("./server.mjs")], { env: { ...process.env, RIG_BIND: "127.0.0.1", RIG_HTTP: PORT, RIG_HTTPS: PORT + 363 }, stdio: "ignore" });
 const browsers = [];
 process.on("exit", () => { server.kill(); for (const b of browsers) try { process.kill(-b.pid, "SIGKILL"); } catch {} rmSync(scratch, { recursive: true, force: true }); });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -82,7 +82,7 @@ async function watch(s) {
 }
 // ai: a key pressed and let go as a keyboard does it (trusted events: a user activation); modifiers 2 is Ctrl
 async function press(s, key, code, vk, modifiers = 0) {
-  for (const type of ["keyDown", "keyUp"]) await s.send("Input.dispatchKeyEvent", { type, key, code, windowsVirtualKeyCode: vk, modifiers, ...(type === "keyDown" && !modifiers ? { text: key } : {}) });
+  for (const type of ["keyDown", "keyUp"]) await s.send("Input.dispatchKeyEvent", { type, key, code, windowsVirtualKeyCode: vk, modifiers, ...(type === "keyDown" && !modifiers && key.length === 1 ? { text: key } : {}) });
 }
 async function until(s, expr, ms, what) {
   for (const t0 = Date.now(); Date.now() - t0 < ms; await sleep(100)) if (await evaluate(s, expr)) return true;
@@ -135,9 +135,10 @@ const SIZES = [
 // ai: 0. The sender at the four sizes.
 {
   const s = await chrome("send");
+  await s.send("Page.bringToFront");   // Focus the headless tab so keyboard and blur events reach the fields.
   const MEASURE_SEND = `(() => {
     const $ = (id) => document.getElementById(id), box = (el) => { const b = el.getBoundingClientRect(); return { top: b.top, bottom: b.bottom, left: b.left, right: b.right, w: b.width, h: b.height }; };
-    return { iw: innerWidth, ih: innerHeight, sw: document.documentElement.scrollWidth, main: box(document.querySelector("main")), c: box($("c")),
+    return { iw: innerWidth, ih: innerHeight, sw: document.documentElement.scrollWidth, main: box(document.querySelector("main")), fullscreen: box($("fs")), c: box($("c")),
       state: $("state").textContent, dt: ${DT}, lab: $("tx").textContent.split("\\n")[0], go: $("go").disabled, full: document.body.classList.contains("full"), dev: ${foldsOpen(SEND_FOLDS)}, hint: !$("pick").hidden && $("sel").checkVisibility() && $("selSum").textContent === "0 items" && !$("pickList").children.length && $("clearPick").disabled,
       buttons: [...document.querySelectorAll("#side button:not([hidden]), #side .btn")].map((b) => b.textContent), bar: [...document.querySelectorAll(".bar .brand, .bar h1, .bar > .btn, .bar > button")].filter((b) => b.checkVisibility()).map((b) => b.textContent).join(","), railHome: document.getElementById("railHome")?.getAttribute("href") ?? "" };
   })()`;
@@ -150,7 +151,7 @@ const SIZES = [
     if (k === 0) check(idle.dev.every((o) => !o), `send ${z.name}: every settings fold closed on a fresh profile (${idle.dev.join()})`);
     if (k === 0) {
       const at = await evaluate(s, FOLDS_AT);
-      check(at === "foldRefresh Refresh: blocks subch fps refresh845 refresh823 refresh67 refresh34 refresh23 refresh12 | foldCode Layout: ring codes size spacing margin pickHex ink paper | foldPerf Performance: enc | logs Developer Tools: stats payload seed", `send ${z.name}: the folds and their controls in order, no group heading (${at})`);
+      check(at === "foldControl Control: source export | foldRefresh Band: blocks subch share845 share823 share67 share34 share23 share12 fps refresh845 refresh823 refresh67 refresh34 refresh23 refresh12 | foldCode Layout: ring codes spacing margin size pickHex ink paper | foldPerf Performance: enc vsync scaling | logs Developer Tools: stats payload seed", `send ${z.name}: the folds and their controls in order, no group heading (${at})`);
     }
     check(idle.state === "" && idle.dt === null && idle.hint && idle.go && idle.buttons.join() === "Start,Fullscreen", `send ${z.name}: idle, no state line or block, the File and Folder tiles and the empty card ("0 items", Clear dimmed) shown, buttons ${idle.buttons.join(" and ")}, Start ${idle.go ? "disabled" : "ENABLED"}`);
     // ai: Home in the bar in portrait, in the rail's last square in landscape, where the bar has the collapser (2026-10-05);
@@ -170,7 +171,7 @@ const SIZES = [
       await s.send("Page.setInterceptFileChooserDialog", { enabled: false });
     }
     await screenshot(s, `${OUT}/send-${z.name}-idle.png`);
-    await navigate(s, `${SEND}?fps=24&payload=test&auto`);
+    await navigate(s, `${SEND}?fps=24&payload=test&stats=1&auto`);
     await until(s, `/painted [\\d.]+\\/s/.test(document.getElementById("tx").textContent) && /^\\d+ sub-channels \\(/.test(document.getElementById("tx").textContent) && !!(${DT})?.rows?.Speed`, 20000, "the test stream painted");
     const seen = [];
     for (const openPanel of [false, true]) {
@@ -187,17 +188,18 @@ const SIZES = [
       check(m.dt?.name === "Test stream" && !m.dt.spin && Object.keys(m.dt.rows).join() === "Speed" && /^[\d.]+\s(KB|MB)\/s$/.test(m.dt.rows.Speed), `${tag}: the block ${JSON.stringify(m.dt)}`);
     }
     check(same(seen[0].main, seen[1].main) && seen[0].v === seen[1].v, `send ${z.name}: Advanced moves neither <main> nor the version (${seen[0].v} sub-channels)`);
+    if (!z.mobile) check(same(seen[0].fullscreen, seen[1].fullscreen) && idle.fullscreen.w === 40 && idle.fullscreen.right === 308,
+      `send ${z.name}: expanding the panels leaves the action buttons in place`);
     if (k === 0) {
       // ai: the page stores each fold's state on its toggle event, a task a busy page can run late: reload after it;
-      // ai: Code and Layout left open, Refresh and Performance closed, so each fold is seen to keep its own
-      const MIX = [true, false, false];
+      // Band alone is open so the edits below have a visible target.
+      const MIX = [false, true, false, false];
       await evaluate(s, setFolds(SEND_FOLDS, MIX));
       await until(s, foldsKept("send", SEND_FOLDS, MIX), 5000, "the folds' open states stored");
       await navigate(s, SEND);
-      // ai: send.mjs awaits the codec's wasm before anything else, and restores the panel at its end: read it once the
-      // ai: module has run (the rate slider's label filled; About is empty on the rig's pages since 2026-10-02), not at the
-      // ai: load event
-      await until(s, `document.getElementById("fpsOut").textContent !== ""`, 10000, "send.mjs run");
+      // The early controls have already drawn the labels by DOMContentLoaded.
+      // The file picker handler is installed once the codec is ready.
+      await until(s, `typeof document.getElementById("addFiles").onclick === "function"`, 10000, "send.mjs run");
       const kept = await evaluate(s, foldsOpen(SEND_FOLDS));
       check(kept.join() === MIX.join(), `send ${z.name}: each fold's open state remembered over a reload (${kept.join()})`);
       await remembered(s, SEND, "ring", "256", "64", `send ${z.name}`);   // ai: the options are the rings' cells since 2026-10-10
@@ -207,40 +209,65 @@ const SIZES = [
       // ai: the blocks label and the size slider's fill at the first paint, before send.mjs has its codec
       // ai: (DOMContentLoaded, the module still awaiting the wasm; the inline script's, from build/blocks.js), and the
       // ai: label after: the blocks of 480 sub-channels under the default senders' layout both times, the fill version 30 of 1 to the C's last (96)
-      await s.send("Page.addScriptToEvaluateOnNewDocument", { source: `document.addEventListener("DOMContentLoaded", () => { window.__firstBlocks = document.getElementById("blocksOut")?.textContent ?? null; window.__firstFill = document.getElementById("blocks")?.style.getPropertyValue("--f") ?? null; });` });
+      await s.send("Page.addScriptToEvaluateOnNewDocument", { source: `document.addEventListener("DOMContentLoaded", () => { window.__firstBlocks = document.getElementById("blocksOut")?.textContent ?? null; window.__firstTotal = document.getElementById("blocksTotal")?.textContent; window.__firstFill = document.getElementById("blocks")?.style.getPropertyValue("--f") ?? null; });` });
       // ai: Bandwidth's subchannels and bytes either way; Show statistics off (the default): the ring Thin, Medium, Thick (the 256, 128, 64);
       // ai: on (the receiver's key, recv:stats, one switch for both pages): the ring by its cells
       const labels = `[window.__firstBlocks, document.getElementById("blocksOut").textContent, document.getElementById("blocksTitle").textContent,
         [...document.getElementById("ring").options].map((o) => o.value + ":" + o.text).join(" "), [...document.getElementById("codes").options].map((o) => o.text).join(" ")].join(" / ")`;
       await navigate(s, SEND);
-      await until(s, `typeof window.__firstBlocks === "string" && document.getElementById("blocksOut").textContent === "480 subchannels, ${KB480}"`, 10000, "the bandwidth label").catch(() => {});
+      await until(s, `typeof window.__firstBlocks === "string" && document.getElementById("blocksOut").textContent === "480 subchannels"`, 10000, "the bandwidth label").catch(() => {});
       const off = await evaluate(s, labels);
-      check(off === `480 subchannels, ${KB480} / 480 subchannels, ${KB480} / Bandwidth / 256:Thin 128:Medium 64:Thick / 1 2`, `send ${z.name}: Show statistics off, the labels before the first paint and after the codec, 480 sub-channels (${off})`);
+      check(off === `480 subchannels / 480 subchannels / Bandwidth / 256:Thin 128:Medium 64:Thick / 1 2`, `send ${z.name}: Show statistics off, the labels before the first paint and after the codec, 480 sub-channels (${off})`);
+      const totals = await evaluate(s, `[window.__firstTotal, document.getElementById("blocksTotal").textContent]`);
+      check(totals.every((v) => v === `${B480} blocks · ${KB480.replace(" ", " ")}`), `send: exact block count and capacity before and after startup (${totals})`);
       const fill0 = await evaluate(s, `window.__firstFill`);
       check(Math.abs(+fill0 - 29 / (VERSIONS[VERSIONS.length - 1] / STEP - 1)) < 1e-9, `send ${z.name}: the size slider's fill drawn before the first paint, 480 sub-channels (${fill0})`);
       await evaluate(s, `localStorage.setItem("recv:stats", "1")`);
       await navigate(s, SEND);
-      await until(s, `typeof window.__firstBlocks === "string" && document.getElementById("blocksOut").textContent === "480 subchannels, ${KB480}"`, 10000, "the bandwidth label").catch(() => {});
+      await until(s, `typeof window.__firstBlocks === "string" && document.getElementById("blocksOut").textContent === "480 subchannels"`, 10000, "the bandwidth label").catch(() => {});
       const on = await evaluate(s, labels + ` + " / " + document.getElementById("stats").value`);
-      check(on === `480 subchannels, ${KB480} / 480 subchannels, ${KB480} / Bandwidth / 64:64 128:128 256:256 / 1 2 / 1`, `send ${z.name}: Show statistics on (the receiver's key), the labels before the first paint and after the codec (${on})`);
+      check(on === `480 subchannels / 480 subchannels / Bandwidth / 64:64 128:128 256:256 / 1 2 / 1`, `send ${z.name}: Show statistics on (the receiver's key), the labels before the first paint and after the codec (${on})`);
       const ringWas = await evaluate(s, `document.getElementById("ring").value`);   // ai: the kept ring (remembered above leaves one)
       await evaluate(s, `(() => { const e = document.getElementById("stats"); e.value = "0"; e.dispatchEvent(new Event("change")); })()`);
       const back = await evaluate(s, `[localStorage.getItem("recv:stats"), document.getElementById("blocksTitle").textContent, document.getElementById("blocksOut").textContent, document.getElementById("ring").value].join(" / ")`);
-      check(back === `0 / Bandwidth / 480 subchannels, ${KB480} / ${ringWas}`, `send ${z.name}: Show statistics turned off on the sender, kept under the receiver's key, the labels redrawn, the ring kept at ${ringWas} (${back})`);
-      // ai: Refresh's delays (2026-11-17, the C's rule through ob.mjs; Rate refresh 2026-11-12): four sliders 1 to 30 in Refresh after
-      // ai: FPS (6/7, 3/4, 2/3, 1/2; 6/7 and 3/4 one until 2026-11-22), 1 each by default; one moved to 13 kept over a reload (send:refresh67), its
-      // ai: label 13 before the first paint (the inline script's) and after the codec; set back to 1 for the steps after
-      const REF = `["refresh67", "refresh34", "refresh23", "refresh12"].map((id) => { const e = document.getElementById(id), o = document.getElementById(id + "Out"); return e ? [e.closest("details")?.id, e.type, e.min, e.max, e.value, o?.textContent].join(":") : "none"; }).join(" ")`;
-      const refAt = await evaluate(s, REF);
-      check(refAt === ["67", "34", "23", "12"].map(() => "foldRefresh:range:1:30:1:1").join(" "), `send ${z.name}: Refresh's delays in Refresh, four sliders 1 to 30 at 1 (${refAt})`);
-      await evaluate(s, `(() => { const e = document.getElementById("refresh67"); e.value = "13"; e.dispatchEvent(new Event("change")); })()`);
-      await s.send("Page.addScriptToEvaluateOnNewDocument", { source: `document.addEventListener("DOMContentLoaded", () => { window.__firstRefresh = document.getElementById("refresh67Out")?.textContent ?? null; });` });
+      check(back === `0 / Bandwidth / 480 subchannels / ${ringWas}`, `send ${z.name}: Show statistics turned off on the sender, kept under the receiver's key, the labels redrawn, the ring kept at ${ringWas} (${back})`);
+      const refAt = await evaluate(s, `[...document.querySelectorAll("#delays input")].map(e => [e.id, e.value, e.disabled].join(":")).join(" ")`);
+      check(refAt === ["845", "823", "67", "34", "23", "12"].map((id, i) => "refresh" + id + ":1:" + (i < 2)).join(" "), `send: only rates in the band allow refresh edits (${refAt})`);
+      const edit = async (id, n) => {
+        await evaluate(s, `document.getElementById("${id}").select()`);
+        await s.send("Input.insertText", { text: String(n) });
+        await press(s, "Enter", "Enter", 13);
+      };
+      await edit("refresh67", 13);
+      await edit("refresh67", 31);
+      await s.send("Page.addScriptToEvaluateOnNewDocument", { source: `document.addEventListener("DOMContentLoaded", () => { window.__firstRefresh = document.getElementById("refresh67")?.value; });` });
       await navigate(s, SEND);
-      await until(s, `typeof window.__firstRefresh === "string" && document.getElementById("fpsOut").textContent !== ""`, 10000, "send.mjs run").catch(() => {});
-      await sleep(300);
-      const refKept = await evaluate(s, `[localStorage.getItem("send:refresh67"), window.__firstRefresh, document.getElementById("refresh67").value, document.getElementById("refresh67Out").textContent].join(" / ")`);
-      check(refKept === "13 / 13 / 13 / 13", `send ${z.name}: a delay of 13 kept over a reload, its label before the first paint and after (${refKept})`);
-      await evaluate(s, `(() => { const e = document.getElementById("refresh67"); e.value = "1"; e.dispatchEvent(new Event("change")); })()`);
+      await until(s, `typeof window.__firstRefresh === "string" && document.getElementById("addFiles").onclick !== null`, 10000, "sender initialized");
+      const refKept = await evaluate(s, `[localStorage.getItem("send:refresh67"), window.__firstRefresh, document.getElementById("refresh67").value].join(" / ")`);
+      check(refKept === "13 / 13 / 13", `send: a delay of 13 kept after an invalid edit and reload (${refKept})`);
+      await edit("refresh67", 1);
+      const fps = await evaluate(s, `(() => {
+        const $ = (id) => document.getElementById(id), choose = (value) => document.querySelector('#vsync + .chips [data-value="' + value + '"]').click();
+        const buttons = [...$("fpsChoices").children].map(b => b.value);
+        choose(0);
+        const slider = !$("fps").hidden && $("fpsChoices").hidden;
+        $("fps").value = 25;
+        $("fps").dispatchEvent(new Event("change"));
+        choose(1);
+        const nearest = $("fps").value;
+        $("fpsChoices").firstElementChild.click();
+        return [buttons.join("/"), slider, nearest, $("fps").value, $("fps").hidden];
+      })()`);
+      check(fps.join() === "60/30/20/15/10,true,30,60,true", `send: VSync selects desktop frame rates and resolves ties upward (${fps})`);
+      const payload = (value) => evaluate(s, `document.querySelector('#payload + .chips [data-value="${value}"]').click()`);
+      await payload("test");
+      await edit("share845", 10);
+      check(await evaluate(s, `document.getElementById("go").disabled && document.getElementById("blocksTotal").textContent === "110% of 100%"`), "send: an incomplete band blocks Start");
+      await edit("share67", 29);
+      check(await evaluate(s, `!document.getElementById("go").disabled && !document.getElementById("refresh845").disabled && +document.querySelector("#counts span").textContent > 0`), "send: a balanced band enables Start and the new rate");
+      await evaluate(s, `document.getElementById("resetShares").click()`);
+      check(await evaluate(s, `!localStorage.getItem("send:shares") && document.getElementById("refresh845").disabled`), "send: Reset restores the default split");
+      await payload("file");
       await evaluate(s, setFolds(SEND_FOLDS, false));
       await navigate(s, `${SEND}?fps=24&payload=test&auto`);
       await until(s, `/^\\d+ sub-channels \\(/.test(document.getElementById("tx").textContent)`, 20000, "the test stream painted");
@@ -264,7 +291,7 @@ const SIZES = [
     // ai: went, 2026-11-27), Space on a focused button is the hotkey and not that button's press, F full screen and back,
     // ai: Ctrl+O nothing while the test stream is the payload
     if (k === 0) {
-      const now = () => evaluate(s, `({ dt: ${DT}, running: document.getElementById("go").hidden && !document.getElementById("stop").hidden, paused: !!document.getElementById("pause"), full: document.body.classList.contains("full") })`);
+      const now = () => evaluate(s, `({ dt: ${DT}, running: document.getElementById("go").hidden && !document.getElementById("stop").hidden, full: document.body.classList.contains("full") })`);
       await press(s, " ", "Space", 32); await sleep(200);
       const a = await now();
       await press(s, "k", "KeyK", 75); await sleep(200);
@@ -282,9 +309,8 @@ const SIZES = [
       await press(s, "o", "KeyO", 79, 2);
       const opened = await none;
       await s.send("Page.setInterceptFileChooserDialog", { enabled: false });
-      // ai: no Pause anywhere: Space stops the run (Start back, no block), K starts it again
-      check(!a.running && !a.paused && a.dt === null, `send ${z.name}: Space stops, no Pause (${JSON.stringify(a)})`);
-      check(b.running, `send ${z.name}: K starts again (${JSON.stringify(b.dt)})`);
+      check(!a.running && a.dt === null, `send ${z.name}: Space stops with statistics off (${JSON.stringify(a)})`);
+      check(b.running && !b.dt, `send ${z.name}: K starts again with statistics off (${JSON.stringify(b.dt)})`);
       check(!c.running && !c.full, `send ${z.name}: Space with Fullscreen focused stops, not Fullscreen (full ${c.full})`);
       check(d.full && !e.full, `send ${z.name}: F enters full screen and leaves it`);
       check(!opened, `send ${z.name}: Ctrl+O opens nothing while the test stream is the payload`);
@@ -301,7 +327,7 @@ const SIZES = [
     put(join(src, "album", "x.txt"), "x".repeat(40)); put(join(src, "album", "sub", "y.txt"), "y".repeat(50));
     await size(s, SIZES[3]);
     await navigate(s, SEND);
-    await until(s, `document.getElementById("fpsOut").textContent !== ""`, 10000, "send.mjs run");
+    await until(s, `typeof document.getElementById("addFiles").onclick === "function"`, 10000, "send.mjs run");
     const setFiles = async (id, files) => {
       const { result } = await s.send("Runtime.evaluate", { expression: `document.getElementById("${id}")` });
       await s.send("DOM.setFileInputFiles", { objectId: result.objectId, files });
@@ -438,7 +464,7 @@ const SIZES = [
     if (k === 0) {
       const shut = await evaluate(s, foldsOpen(RECV_FOLDS)), at = await evaluate(s, FOLDS_AT);
       check(shut.every((o) => !o), `${z.name}: every settings fold closed on a fresh profile (${shut.join()})`);
-      check(at === "foldCamera Camera: cam res lock fps zoom | foldPerf Performance: dec | logs Developer Tools: stats", `${z.name}: the folds and their controls in order, no group heading (${at})`);
+      check(at === "foldCamera Camera: cam res resolution format lock fps crop zoom | foldPerf Performance: dec smart batch fileGb limit | logs Developer Tools: stats replays", `${z.name}: the folds and their controls in order, no group heading (${at})`);
     }
     for (const openPanel of [false, true]) {
       await evaluate(s, setFolds(RECV_FOLDS, openPanel));
@@ -457,11 +483,20 @@ const SIZES = [
     }
     // ai: Camera closed and Decoder open: each remembered over a reload (then closed again for the next size)
     if (k === 0) {
+      const performancePanel = await evaluate(s, `(() => {
+        const $ = (id) => document.getElementById(id);
+        const choose = (id, value) => { $(id).value = value; $(id).dispatchEvent(new Event("change")); };
+        const defaults = [$("smart").value, $("batchOut").textContent, $("limitOut").textContent];
+        choose("smart", "0"); choose("batch", "8"); choose("limit", "10"); choose("dec", "cpu");
+        return [defaults.join("/"), $("batch").disabled, $("batchOut").textContent, $("limitOut").textContent, $("fileGb").value];
+      })()`);
+      check(performancePanel.join() === "1/32/50 GB,true,8,No limit,0", `receive: performance settings, GPU batch size disabled on CPU (${performancePanel})`);
       const MIX = [false, true];
       await evaluate(s, setFolds(RECV_FOLDS, MIX));
       await until(s, foldsKept("recv", RECV_FOLDS, MIX), 5000, "the folds' open states stored");
       await navigate(s, BASE);
       const kept = await evaluate(s, foldsOpen(RECV_FOLDS));
+      check(await evaluate(s, `document.getElementById("smart").value === "0" && document.getElementById("batch").value === "8" && document.getElementById("limitOut").textContent === "No limit"`), "receive: all three performance settings persist");
       check(kept.join() === MIX.join(), `${z.name}: each fold's open state remembered over a reload (${kept.join()})`);
       // ai: a menu in a fold, kept as the sender's are (the decoder's and the GPU crop's went 2026-10-25)
       await remembered(s, BASE, "fps", "30", "60", z.name);
@@ -573,7 +608,7 @@ const SIZES = [
 
   const t = await chrome("test", [`--use-file-for-fake-video-capture=${testPath}`]);
   await size(t, SIZES[0]);
-  await navigate(t, `${BASE}?auto&seen`);
+  await navigate(t, `${BASE}?auto&seen&stats=1`);
   await until(t, `(${DT})?.name === "Test stream" && /% registered, \\d+ sub-channels$/.test(document.getElementById("lab").textContent)`, 30000, "the test stream read");
   await sleep(1200);
   const ts = await evaluate(t, `(() => { const $ = (id) => document.getElementById(id); return { dt: ${DT}, lab: $("lab").textContent, why: $("why").textContent }; })()`);
@@ -657,10 +692,10 @@ const SIZES = [
   // ai: The received file's card at a laptop's size, a mouse's (2026-11-06): Open, Save (and Share where the browser
   // ai: shares files) as tiles on one row in equal cells, Open solid, in a column at most 36rem wide centred in the area
   // ai: beside the column, the card under them; the column's one button Start, its label's width.
-  const DONE = `(() => { const $ = (id) => document.getElementById(id), r = (el) => el.getBoundingClientRect(), d = r($("done")), side = r($("side"));
+  const DONE = `(() => { const $ = (id) => document.getElementById(id), r = (el) => el.getBoundingClientRect(), d = r($("done")), side = r($("col"));
     const tiles = [...document.querySelectorAll("#done .tile")].filter((t) => !t.hidden).map(r), near = (a, b) => Math.abs(a - b) < 1;
     return { shown: !$("done").hidden, n: tiles.length, row: tiles.every((t) => near(t.top, tiles[0].top) && near(t.width, tiles[0].width)), w: d.width,
-      centred: near(d.left - side.right, innerWidth - d.right) || Math.abs((d.left + d.right) / 2 - (side.right + innerWidth) / 2) < 2, card: r(document.querySelector("#done .sel")).top >= tiles[0].bottom,
+      centred: near(d.left - side.right - 3, innerWidth - d.right), card: r(document.querySelector("#done .sel")).top >= tiles[0].bottom,
       solid: $("open").classList.contains("primary"), go: r($("go")).width, spilled: [...document.querySelectorAll("#done .tile")].filter((t) => t.scrollWidth > t.clientWidth + 1).length }; })()`;
   const dn = await evaluate(s, DONE);
   check(dn.shown && dn.n >= 2 && dn.row && dn.w <= 576.5 && dn.centred && dn.card && dn.solid && dn.go < 120 && !dn.spilled,
@@ -670,8 +705,8 @@ const SIZES = [
   await size(s, SIZES[3]);
   await sleep(300);
   await screenshot(s, `${OUT}/recv-desktop-received-stopped.png`);
-  const rt = await evaluate(s, `(() => { const r = document.querySelector("#done .tiles").getBoundingClientRect(), side = document.getElementById("side").getBoundingClientRect(); return { w: r.width, h: r.height, x: r.left - side.right, mw: innerWidth - side.right }; })()`);
-  const same = sendTiles && Math.abs(rt.w - sendTiles.w) < 1 && Math.abs(rt.h - sendTiles.h) < 1 && Math.abs(rt.x - sendTiles.x) < 2 && Math.abs(rt.mw - sendTiles.mw) < 2;
+  const rt = await evaluate(s, `(() => { const r = document.querySelector("#done .tiles").getBoundingClientRect(), edge = document.getElementById("col").getBoundingClientRect().right + 3; return { w: r.width, h: r.height, x: r.left - edge, mw: innerWidth - edge }; })()`);
+  const same = sendTiles && Math.abs(rt.w - sendTiles.w) < 1 && Math.abs(rt.h - sendTiles.h) < 1 && Math.abs(2 * rt.x + rt.w - rt.mw) < 1 && Math.abs(2 * sendTiles.x + sendTiles.w - sendTiles.mw) < 1;
   check(same, `received at the desktop size: the tiles ${rt.w} x ${rt.h} px at ${Math.round(rt.x)} px into the area, the sender's ${sendTiles ? `${sendTiles.w} x ${sendTiles.h} at ${Math.round(sendTiles.x)}` : "not measured"}`);
   check(!s.errors.length, `no console errors over the transfer${s.errors.length ? `: ${s.errors.join("; ")}` : ""}`);
   // ai: The column's floor (recv.mjs actionsFloor): Start or Stop with no word broken; a column saved at 180 px is lifted
@@ -679,14 +714,14 @@ const SIZES = [
   const ACTS = `(() => { const $ = (id) => document.getElementById(id); return { spilled: $("go").scrollWidth > $("go").clientWidth + 1, w: $("go").getBoundingClientRect().width,
       side: parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--side")), go: $("go").textContent }; })()`;
   for (const w of [500, 180]) {
-    await evaluate(s, `localStorage.setItem("recv:side", "${w}")`);
+    await evaluate(s, `localStorage.setItem("tools:side", "${w}")`);
     await navigate(s, BASE);
     await until(s, `document.documentElement.style.getPropertyValue("--side") !== "" && document.getElementById("go").textContent === "Start"`, 10000, "the column's width restored");
     const m = await evaluate(s, ACTS);
     await screenshot(s, `${OUT}/recv-laptop-actions-${w}.png`);
-    check(!m.spilled && m.w < 120 && (w === 180 ? m.side >= 180 : m.side === 500), `the column at ${w} px: Start its label's width (${Math.round(m.w)} px), the column ${m.side} px`);
+    check(!m.spilled && m.w === 40 && (m.side === Math.max(288, w)), `the column at ${w} px: Start its label's width (${Math.round(m.w)} px), the column ${m.side} px`);
   }
-  await evaluate(s, `localStorage.removeItem("recv:side")`);
+  await evaluate(s, `localStorage.removeItem("tools:side")`);
   // ai: The column's edge as a sash under a mouse (2026-11-01, ui.mjs sideResizer): pulled under half its floor it closes to
   // ai: the rail, pulled out from the rail it opens at the width it was dragged to; a phone has the collapser instead.
   {
@@ -700,7 +735,7 @@ const SIZES = [
       await s.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: to, y, button: "left", clickCount: 1 });
       await sleep(200);
     };
-    const STATE = `(() => ({ shut: document.body.classList.contains("collapsed"), kept: localStorage.getItem("recv:collapsed"),
+    const STATE = `(() => ({ shut: document.body.classList.contains("collapsed"), kept: localStorage.getItem("tools:collapsed"),
       side: parseFloat(getComputedStyle(document.body).getPropertyValue("--side")), edge: getComputedStyle(document.querySelector(".side-edge")).display,
       button: getComputedStyle(document.getElementById("collapse")).display, rail: getComputedStyle(document.getElementById("rail")).display,
       at: ((r) => r.left + r.width / 2)(document.querySelector(".side-edge").getBoundingClientRect()) }))()`;
@@ -719,7 +754,22 @@ const SIZES = [
     await sleep(200);
     const clicked = await evaluate(s, STATE);
     check(!clicked.shut && clicked.kept === "0", `the rail's expander clicked opens the column (collapsed ${clicked.shut}, kept ${clicked.kept})`);
-    await evaluate(s, `localStorage.removeItem("recv:side"); localStorage.removeItem("recv:collapsed")`);
+    await s.send("Runtime.evaluate", { expression: `document.getElementById("fs").click()`, userGesture: true });
+    await until(s, `document.body.classList.contains("full") && document.querySelector("main").clientWidth === innerWidth`, 5000, "receiver fullscreen");
+    await s.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 150 });
+    await until(s, `document.getElementById("collapse").checkVisibility()`, 5000, "fullscreen rail");
+    await evaluate(s, `document.getElementById("collapse").click()`);
+    check(await evaluate(s, `document.getElementById("foldCamera").checkVisibility() && document.querySelector("main").clientWidth === innerWidth`), "receive: fullscreen controls overlay the picture");
+    await evaluate(s, `document.getElementById("fs").click()`);
+    await until(s, `!document.body.classList.contains("full") && !document.fullscreenElement`, 5000, "leave receiver fullscreen");
+    // Dragging shut previously crossed the minimum width. Set the width
+    // for the navigation check after that gesture.
+    await drag((await evaluate(s, STATE)).at, 400);
+    const receiverWidth = await evaluate(s, `document.getElementById("col").clientWidth`);
+    await navigate(s, SEND);
+    const senderWidth = await evaluate(s, `document.getElementById("col").clientWidth`);
+    check(receiverWidth === 400 && senderWidth === receiverWidth, `send: receiver's chosen width survives switching tools (${receiverWidth} to ${senderWidth})`);
+    await evaluate(s, `localStorage.removeItem("tools:side"); localStorage.removeItem("tools:collapsed")`);
   }
 
   // ai: 4. Home (2026-10-01) in the same profile: the file just received is listed, its Save holds its bytes and Open opens
@@ -758,10 +808,9 @@ const SIZES = [
     console.log(`     home ${z.name}: ${h.rows.join(" | ")}; ${h.acts}; headings ${h.heads}; solid ${h.solid}`);
     check(h.sw <= h.iw, `home ${z.name}: no horizontal scroll (${h.sw} of ${h.iw})`);
     check(h.rows.length === 1 && h.rows[0].startsWith(NAME) && /300\sKB/.test(h.rows[0]) && /^Open,Save,(Share,)?Delete$/.test(h.acts) && h.download === NAME && !h.empty, `home ${z.name}: "${h.rows[0]}" listed with ${h.acts}`);
-    // ai: a PC's Home (2026-11-06, a window 900 px wide or more without a touch screen): About, Download (2026-12-10) and
-    // ai: Source code in the bar
+    // Desktop Home puts About and Source code in the bar, Download below the tiles.
     const pc = !z.mobile && z.w >= 900;
-    check(h.bar === (pc ? "LIZARD,About,Download,Source code" : "LIZARD") && h.solid === (z.mobile ? "recv" : "send"), `home ${z.name}: the bar "${h.bar}", the solid one ${h.solid}`);
+    check(h.bar === (pc ? "LIZARD,About,Source code" : "LIZARD") && h.solid === (z.mobile ? "recv" : "send"), `home ${z.name}: the bar "${h.bar}", the solid one ${h.solid}`);
     // ai: a phone's (2026-11-07, the apps' the same): Delete all on the files' heading, no Settings section's heading (its
     // ai: Received files row gone), the row's date short (the file came in today: its time, no year)
     if (!pc) check(h.clear && h.heads === "Received files" && /\d:\d\d/.test(h.meta) && !/20\d\d/.test(h.meta),
@@ -771,7 +820,7 @@ const SIZES = [
       // ai: menu; Delete all on the heading; no Settings section
       const p = await evaluate(s, `(() => { const $ = (id) => document.getElementById(id), r = (el) => el.getBoundingClientRect(), a = r($("send")), b = r($("recv")), m = r(document.querySelector("main")), row = document.querySelector("#list li"), vis = (el) => !!el && el.checkVisibility();
         const pad = parseFloat(getComputedStyle(document.querySelector("main")).paddingLeft);
-        return { cards: Math.round(a.height) === 200 && Math.round(b.height) === 200 && Math.abs(a.width - b.width) < 1 && Math.abs(a.left - (m.left + pad)) < 1 && Math.abs(b.right - (m.right - pad)) < 1,
+        return { cards: vis($("downloadTop")) && r($("downloadTop")).top >= b.bottom && Math.round(a.height) === 200 && Math.round(b.height) === 200 && Math.abs(a.width - b.width) < 1 && Math.abs(a.left - (m.left + pad)) < 1 && Math.abs(b.right - (m.right - pad)) < 1,
           size: row.querySelector(".c-size").textContent, when: vis(row.querySelector(".c-when")) && row.querySelector(".c-when").textContent !== "", open: vis(row.querySelector(".c-open")), meta: vis(row.querySelector(".meta")),
           clear: vis($("clearAllTop")), settings: vis(document.querySelector(".settings")), cols: vis(document.querySelector("#files .cols")) }; })()`);
       check(p.cards && /^300\sKB$/.test(p.size) && p.when && p.open && !p.meta && p.clear && !p.settings && p.cols, `home ${z.name}: the PC's layout (cards ${p.cards}, size "${p.size}", date ${p.when}, Open ${p.open}, Delete all on the heading ${p.clear}, Settings ${p.settings ? "shown" : "gone"})`);

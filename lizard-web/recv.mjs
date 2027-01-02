@@ -27,29 +27,9 @@ import { frameTap } from "./vframes.mjs";
 import { verdict } from "./verdict.mjs";
 import { logPost } from "./devlog.mjs";
 import { R_RING, SPAN, MODULES, N_FOR, NAME, subchOf, PAYLOAD } from "../liblizard/sim/ob.mjs";
-import { remember, persist, restoreSaved, bytes, rate, left, registerApp, collapser, sideResizer, slider, nameParts, details, warnings, icon, chips, greyOut } from "./ui.mjs";
+import { bytes, rate, left, registerApp, toolWindow, nameParts, details, warnings, icon, greyOut } from "./ui.mjs";
 import { open as openKept, list as listKept, watch as watchLibrary, typeOf } from "./library.mjs";
 const $ = (id) => document.getElementById(id), video = $("v"), shot = $("shot"), sctx = shot.getContext("2d", { willReadFrequently: true });
-// ai: The folds (Camera, Decoder, Developer Tools; one Settings fold, recv:dev, until 2026-11-12; the Developer panel
-// ai: until 2026-10-01) open as they were left, each its own, kept as recv:<id>, a phone session
-// ai: being a series of reloads; restored here, at the top of the module, so nothing is seen to move. Errors a user must
-// ai: see go over the camera's box (#idle) instead.
-// ai: the few-choice settings as chips (ui.mjs chips; the inline script drew them before the first paint)
-for (const sel of document.querySelectorAll("select[data-chips]")) chips(sel);
-for (const d of document.querySelectorAll(".settings>details")) remember(d, `recv:${d.id}`);
-collapser($("collapse"), "recv:collapsed");   // ai: the sidebar collapser (ui.mjs); the camera box takes the width
-// ai: The column's floor (ui.mjs sideResizer; the apps' RowFloor): Start or Pause (Stop until 2026-11-28) with no word broken, the longer label
-// ai: in the button's font plus its padding, and the column's own padding (2026-11-06: the column's one button; the
-// ai: received file's row was measured too while it stood here). Measured on a canvas, so the label not shown counts.
-function actionsFloor() {
-  const b = getComputedStyle($("go")), side = getComputedStyle($("side"));
-  const c = (actionsFloor.ctx ??= document.createElement("canvas").getContext("2d"));
-  c.font = `${b.fontStyle} ${b.fontWeight} ${b.fontSize} ${b.fontFamily}`;
-  const w = (label) => c.measureText(label).width + parseFloat(b.paddingLeft) + parseFloat(b.paddingRight);
-  return Math.ceil(Math.max(w("Start"), w("Pause")) + parseFloat(side.paddingLeft) + parseFloat(side.paddingRight));
-}
-sideResizer("recv:side", actionsFloor, "recv:collapsed");   // ai: the column's edge dragged to resize it (2026-10-05), no narrower than the actions need
-// ai: The app's shell (2026-10-01): the bar's Settings, the first-run tip, About and the installed app's worker.
 registerApp();
 const PARAMS = new URLSearchParams(location.search), VERIFY = PARAMS.has("verify");
 // ai: The lab's switches that were test-only menus until 2026-10-01, URL parameters alone since, each read where its
@@ -168,7 +148,7 @@ function showState() {
   // ai: and once done, until the page offers the file (the engine's file message): Saving in Decoding's row
   const decoding = !!h && !offered && !testing && (!!xferNow.inHand || !!xferNow.done);
   if (ui.err || ui.starting || loading) d = null;
-  else if (testing) d = { name: "Test stream", test: true, rows: [["Speed", speedNow()]] };
+  else if (testing) d = $("stats").value === "1" ? { name: "Test stream", test: true, rows: [["Speed", speedNow()]] } : null;
   else if (decoding) {
     frac = 1;
     d = { name: h.name || "a file", spin: true, frac, rows: [["Received", nb(bytes(xferNow.bytesIn ?? h.length))], ["Size", nb(bytes(h.length))],
@@ -199,6 +179,7 @@ function showState() {
   const why = whyNow.length ? whyNow : on && held.whyList?.length && t - held.whyAt < 2000 ? held.whyList : [];
   const run = running && (!ui.received || held.kept);
   if (run && d) held.dt = d;
+  if (held.dt?.test && $("stats").value !== "1") held.dt = null;
   if (run && why.length) held.why = why;
   details($("dt"), d ?? (run ? held.dt : null), !d && run && !!held.dt);
   $("lab").textContent = on ? ui.lab : "";
@@ -228,7 +209,8 @@ function showState() {
   if (!ui.err) ui.said = "";
   else if (ui.err !== ui.said) { ui.said = ui.err; sayErr(ui.err); }
   // ai: one solid button on the page at a time: Start while nothing waits, else Open
-  go.textContent = on ? "Pause" : "Start";
+  go.querySelector(".sr-only").textContent = on ? "Pause" : "Start";
+  go.classList.toggle("playing", on);
   go.classList.toggle("primary", !on && !ui.received);
   go.disabled = ui.starting || (!on && fileChosen() && !picks.length);   // ai: File with nothing picked: nothing to play
   // ai: the collapsed rail (recv.html #rail): the camera's Stop (a square) or Start, the last second's rate while a file or the
@@ -335,10 +317,10 @@ const FIXED = Math.min(CORES, Math.max(0, Math.floor(+LAB("workers", 0)) || 0));
 let camLabel = "", camRate = 0;
 function showCamera() {
   const a = $("cam").querySelector('option[value="auto"]');
-  if (a) a.textContent = camLabel || "Camera";
+  if (a && !a.hidden) a.textContent = camLabel || "Camera";
   // ai: a file has no resolution, rate, phase lock or zoom of the camera's: greyed at the camera's (ui.mjs greyOut,
   // ai: 2026-11-18; hidden before, as the apps')
-  for (const r of ["resRow", "fpsRow", "lockRow", "zoomRow"]) greyOut($(r), fileChosen());
+  for (const r of ["resRow", "fpsRow", "zoomRow"]) greyOut($(r), fileChosen());
   $("fps").querySelector('option[value="auto"]').textContent = String(camRate || 60);
 }
 // ai: The camera's frame as a VideoFrame (lizard-web/vframes.mjs), with the crop the grab would have read back, in place of the
@@ -490,6 +472,13 @@ engine.onmessage = ({ data: m }) => {
   if (m.type === "result" || m.type === "busy") { eng.inflight = Math.max(0, eng.inflight - 1); onResult(m); return fileRoom(); }
   // ai: the decoder in use: "gpu" once its trial passed, "cpu" before and where it failed (why)
   if (m.type === "decoder") { eng.decoder = m.decoder; eng.gpuWhy = m.why ?? ""; if (m.why) console.info(`GPU decoder: ${m.why}`); showCfg(); return; }
+  if (m.type === "xfer" && m.refusal === "limit") {
+    if (sourceOn() && m.limit === +$("fileGb").value * 1e9) {
+      ui.err = `File too large: ${bytes(m.header.length)}, over the ${bytes(m.limit)} limit`;
+      stopCamera();
+    }
+    return;
+  }
   if (m.type === "xfer" && m.header?.root && m.header.root !== xferRoot) {
     // ai: the dedupe kept: a block names its file by its TOI (src/xfer.h; the ids were cleared here until 2026-11-19)
     if (xferRoot) { file = ""; tFirst = 0; avgAt = 0; }
@@ -576,8 +565,11 @@ function gpuOn() { return !!navigator.gpu && $("dec").value === "gpu"; }
 // ai: The receiver, once a page (engine-worker.mjs config): LIZARD's decoders told nothing (every picture of the ladder,
 // ai: each at its top: the word names which, and a receiver reads any version it names), the transfer's store, the
 // ai: pool's bounds.
+function performanceSettings() {
+  return { gpu: gpuOn(), smart: $("smart").value === "1", batch: +$("batch").value, fileGb: +$("fileGb").value };
+}
 function setConfig() {
-  config = { store: STORE, workers: FIXED, ceiling: CORES, gpu: gpuOn() };
+  config = { store: STORE, workers: FIXED, ceiling: CORES, ...performanceSettings() };
   engine.postMessage({ type: "config", ...config });
   cur = fresh(); buckets = [];
   showCfg();
@@ -961,6 +953,7 @@ async function start() {
   if (avgAt && ui.stoppedAt) avgAt += performance.now() - ui.stoppedAt;
   ui.stoppedAt = 0;
   showState();
+  engine.postMessage({ type: "start", ...performanceSettings() });
   try { await (fileChosen() ? startFile() : startCamera()); }
   catch (e) { console.error("camera did not start:", e); if (sourceOn()) stopCamera(); ui.err = startError(e); }
   finally { ui.starting = false; showState(); }
@@ -1205,7 +1198,6 @@ async function zoomTo(v) {
   } catch (e) { console.warn("zoom refused:", e); }
   finally { zoomBusy = false; zoomWant = null; }
 }
-slider($("zoom"));
 $("zoom").addEventListener("input", () => { showZoom(); if (track && !ui.starting) zoomTo(+$("zoom").value); });
 $("zoom").addEventListener("change", () => { if (track) try { localStorage.setItem(zoomKey(), $("zoom").value); } catch {} });
 // The last try is the fallback. A first try refused on anything but facingMode goes straight to it, since the one
@@ -1317,13 +1309,18 @@ renderPick();
 async function listCameras(choose) {
   const sel = $("cam"), want = typeof choose === "string" ? choose : sel.value;   // ai: devicechange hands its event
   const devs = (await navigator.mediaDevices?.enumerateDevices?.().catch(() => []) ?? []).filter((d) => d.kind === "videoinput" && d.deviceId);
-  const auto = new Option(camLabel || "Camera", "auto");
-  auto.hidden = auto.disabled = true;
+  const auto = new Option(camLabel || devs[0]?.label || "Camera", "auto");
+  // Keep a selectable camera beside File before the permission prompt.
+  auto.hidden = auto.disabled = devs.some((d) => d.label && d.label === auto.text) && (!!camLabel || devs.length === 1);
   sel.replaceChildren(auto, ...devs.map((d, i) => new Option(d.label || `Camera ${i + 1}`, d.deviceId)), new Option("File", "file"));
   sel.value = [...sel.options].some((o) => o.value === want) ? want : "auto";
   // ai: the camera last chosen here, once the list has it (a list read at load, before any start, where the browser gives
   // ai: ids; never under a running camera, which would then not be the one the menu names)
-  if (!track && sel.value === "auto" && !new URLSearchParams(location.search).has("cam")) restoreSaved(sel, "recv:cam");
+  if (!track && sel.value === "auto") {
+    let id = PARAMS.get("cam");
+    if (!id) try { id = localStorage.getItem("recv:cam"); } catch {}
+    if (devs.some((d) => d.deviceId === id)) sel.value = id;
+  }
   if (sel.value === "file" && want !== "file") sel.value = "auto";   // ai: File only as chosen on this page
   if (sel.value !== "file") camWas = sel.value;
   showCamera();
@@ -1334,15 +1331,23 @@ document.addEventListener("visibilitychange", async () => { if (track && documen
 // Controls can be preset from the URL: recv.html?workers=4&res=1280x720&auto
 // ai: The folds' menus as the user last left them (localStorage, since 2026-09-29);
 // ai: the URL's presets after, so a scripted run still gets what it names. The camera's menu fills later (listCameras).
-for (const el of document.querySelectorAll(".settings select:not(#cam):not(#lock)")) persist(el, `recv:${el.id}`);
+toolWindow({
+  toggle: () => $("go").click(),
+  stop: () => { if (sourceOn()) stopCamera(); },
+});
 // ai: GPU acceleration: greyed Off where the browser has no WebGPU; a change told to the engine at once
 if (!navigator.gpu) { $("dec").value = "cpu"; greyOut($("decRow"), true); }
-$("dec").addEventListener("change", () => { if (config) { config.gpu = gpuOn(); engine.postMessage({ type: "gpu", on: config.gpu }); } });
+greyOut($("batchRow"), !gpuOn());
+for (const id of ["dec", "smart", "batch", "fileGb"]) $(id).addEventListener("change", () => {
+  const settings = performanceSettings();
+  greyOut($("batchRow"), !settings.gpu);
+  Object.assign(config, settings);
+  engine.postMessage({ type: "settings", ...settings });
+});
 // ai: Show statistics (Developer Tools, the apps'): on, the green line once a file is in and the lab line and readouts
 $("stats").addEventListener("change", () => { document.body.classList.toggle("stats", $("stats").value === "1"); showState(); });
 document.body.classList.toggle("stats", $("stats").value === "1");
 listCameras();
-for (const [k, v] of new URLSearchParams(location.search)) if ($(k) && "value" in $(k) && [...($(k).options ?? [])].some((o) => o.value === v)) $(k).value = v;
 // ai: LIZARD's decoder from the start, told nothing.
 setConfig();
 showCrop();

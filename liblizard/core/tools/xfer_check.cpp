@@ -112,6 +112,17 @@ int main(int argc, char** argv) {
   namespace sfs = std::filesystem;
   for (const char* d : {"/store", "/store-bad", "/store-test", "/store-resume", "/store-fresh", "/store-forget", "/store-renamed", "/store-renamed2", "/store-release"}) sfs::remove_all(dir + d);
   {
+    XferRx rx("", log);
+    rx.allowAsync(file.size() - 1, 0);
+    const auto refused = feed(rx, stream).p;
+    expect(refused.refusal == "limit" && refused.limit == file.size() - 1 && !refused.done,
+           "a queued file limit applies to the first transfer");
+    rx.allowAsync(file.size(), 0);
+    rx.clear();
+    expect(!rx.progress().header, "clear waits for the queued limit and its own completion");
+    expect(feed(rx, stream).p.done, "the exact limit accepts the file");
+  }
+  {
     XferRx rx(dir + "/store", log);
     printf("file stream:\n");
     Run r = feed(rx, stream);

@@ -17,7 +17,8 @@ import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = fileURLToPath(new URL(".", import.meta.url)), root = resolve(here, ".."), RIG = resolve(root, "research/rig"), HTTP = +process.env.RIG_HTTP || 8080, HTTPS = +process.env.RIG_HTTPS || 8443;   // the self-check runs its own instance on other ports
-const lan = Object.values(networkInterfaces()).flat().find((a) => a.family === "IPv4" && !a.internal)?.address ?? "127.0.0.1";
+const bind = process.env.RIG_BIND || "0.0.0.0";
+const lan = process.env.RIG_BIND ?? Object.values(networkInterfaces()).flat().find((a) => a.family === "IPv4" && !a.internal)?.address ?? "127.0.0.1";
 const MIME = { ".html": "text/html; charset=utf-8", ".mjs": "text/javascript", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json", ".svg": "image/svg+xml", ".css": "text/css", ".webmanifest": "application/manifest+json", ".woff2": "font/woff2" };   // ai: the installed app's manifest (lizard-web/app/, 2026-10-01); the pages' fonts (2026-10-10)
 
 const certDir = join(here, ".cert");
@@ -82,8 +83,8 @@ async function handle(req, res) {
 }
 const safe = (req, res) => handle(req, res).catch((e) => { res.writeHead(500); res.end(String(e)); });
 const inUse = (port) => (e) => { console.error(`server: port ${port}: ${e.code === "EADDRINUSE" ? "in use (RIG_HTTP and RIG_HTTPS name other ports)" : e.message}`); process.exit(1); };
-http(safe).on("error", inUse(HTTP)).listen(HTTP, "0.0.0.0");
-https({ key: readFileSync(join(certDir, `${lan}.key`)), cert: readFileSync(join(certDir, `${lan}.pem`)) }, safe).on("error", inUse(HTTPS)).listen(HTTPS, "0.0.0.0");
+http(safe).on("error", inUse(HTTP)).listen(HTTP, bind);
+https({ key: readFileSync(join(certDir, `${lan}.key`)), cert: readFileSync(join(certDir, `${lan}.pem`)) }, safe).on("error", inUse(HTTPS)).listen(HTTPS, bind);
 
 const rows = [];
 for (let y = 0; y < (matrix?.length ?? 0); y += 2) rows.push(matrix[y].map((t, x) => { const b = matrix[y + 1]?.[x]; return t && b ? " " : t ? "▄" : b ? "▀" : "█"; }).join(""));

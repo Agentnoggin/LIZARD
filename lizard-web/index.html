@@ -9,8 +9,8 @@
   .top{padding-bottom:0}
   /* ai: Home's mark beside LIZARD 48 px (2026-11-16; the tool pages' bars keep ui.css's 28) */
   .bar .brand img{width:48px;height:48px}
-  /* ai: the PC's parts, hidden on a phone: the bar's About, Download and Source code, the files' columns and their cells */
-  .top .pc,.cols,.files .c-size,.files .c-when,.files .c-open,.emptybox{display:none}
+  /* ai: the PC's parts, hidden on a phone: the bar's About and Source code, the download below the tiles, the files' columns and their cells */
+  #downloadTop,.top .pc,.cols,.files .c-size,.files .c-when,.files .c-open,.emptybox{display:none}
   .files .c-act{display:flex;flex:none;align-items:center}
   /* ai: A phone's lists as folds (2026-11-07, the apps' ListFold; a muted label over the rows before): the hairline over
      each, its row 56 px, the title in medium and the count muted after it (.n), a tap on the row opening it (home.mjs
@@ -26,7 +26,6 @@
   .fold.shut .list,.fold.shut .shead .danger{display:none}
   .fold:not(.shut){padding-bottom:16px}
   .fold .list .item:last-child{border-bottom:0}
-  .go{margin-bottom:24px}
   .go{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:16px 0 8px}
   .go .btn{flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:104px;padding:16px;
     border-radius:16px;text-align:center;font-size:18px}
@@ -43,14 +42,17 @@
   @media (min-width:900px) and (pointer:fine),(min-width:900px) and (pointer:none){
     .top{max-width:none;padding:0;border-bottom:1px solid var(--line)}
     .top>.bar{max-width:1120px;margin:0 auto;padding:0 48px;border:0;min-height:64px}
+    .go .btn:not(.primary){font-weight:500}
+    .top .bar{gap:0}
     .top .pc{display:inline-flex}.top .pc.text{font-weight:500;color:var(--muted)}.top .pc:last-child{margin-right:-12px}
     main{max-width:1120px;padding:0 48px 3rem}
-    .go{gap:24px;margin:48px 0 56px}
+    .go{gap:24px;margin:48px 0 20px}
+    #downloadTop{display:flex;margin:0 auto 40px;width:fit-content;height:40px;font-weight:500}
     .go .btn{height:200px;min-height:200px;gap:16px;border-radius:16px;font-size:22px;font-weight:600}
-    .go .btn svg.i{width:48px;height:48px;stroke-width:1.75;margin:0}
+    .go .btn svg.i{width:48px;height:48px;stroke-width:2;margin:0}
     main>section{margin:0 0 48px}
     .fold{border-top:0;padding:0}.fold .list .item:last-child{border-bottom:1px solid var(--line)}
-    .shead{min-height:40px;margin:0 0 8px;cursor:default}.shead .chev,.fold-t .n,#clearPartial{display:none}
+    .shead{min-height:40px;margin:0 0 4px;cursor:default}.shead .chev,.fold-t .n,#clearPartial{display:none}
     .shead h2,section>h2{margin:0;font-size:20px;font-weight:600;color:var(--fg)}
     #clearAllTop{margin-right:-12px}
     .settings{display:none}
@@ -71,14 +73,15 @@
     #files.none .cols{display:none}
     #emptyPc:not([hidden]){display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;height:200px;
       border:2px dashed #bbb;border-radius:16px;color:var(--muted);font-size:15px;font-weight:500}
-    #emptyPc svg.i{width:36px;height:36px;stroke-width:1.5}
+    #emptyPc svg.i{width:36px;height:36px;stroke-width:2}
   }
 </style>
-<div class="top"><header class="bar"><span class="brand"><img src="icon.svg" alt="" width="48" height="48"><span>LIZARD</span></span><span class="grow"></span><button id="aboutTop" class="btn text pc" type="button">About</button><a id="downloadTop" class="btn text pc" href="https://github.com/GenMortoLabs/LIZARD/releases" target="_blank" rel="noopener">Download</a><a class="btn text pc" href="https://github.com/GenMortoLabs/LIZARD" target="_blank" rel="noopener">Source code</a></header></div>
+<div class="top"><header class="bar"><span class="brand"><img src="icon.svg" alt="" width="48" height="48"><span>LIZARD</span></span><span class="grow"></span><button id="aboutTop" class="btn text pc" type="button">About</button><a class="btn text pc" href="https://github.com/GenMortoLabs/LIZARD" target="_blank" rel="noopener">Source code</a></header></div>
 <!-- ai: About's credits on a PC, opened from the bar (the phone's fold below holds the same) -->
 <dialog id="aboutDlg" class="dialog"><div id="aboutPc" class="about-text"></div><div class="row end"><button id="aboutClose" type="button">Close</button></div></dialog>
 <main>
   <div class="go"><a id="send" class="btn" href="send.html"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>Send</a><a id="recv" class="btn" href="recv.html?auto"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>Receive</a></div>
+  <a id="downloadTop" class="btn text pc" href="https://github.com/GenMortoLabs/LIZARD/releases" target="_blank" rel="noopener">Download</a>
   <section id="partial" class="fold" aria-labelledby="partial-h" hidden><div class="shead"><h2 id="partial-h"><button id="partialFold" class="fold-t" type="button" aria-expanded="false"><span class="ft">Unfinished</span><span id="partialN" class="n"></span></button></h2><button id="clearPartial" class="text danger" type="button">Delete all</button><span class="chev" aria-hidden="true"></span></div>
     <div class="cols" aria-hidden="true"><span>Name</span><span>Progress</span><span>Started</span><span></span></div>
     <ul id="partialList" class="list files"></ul>

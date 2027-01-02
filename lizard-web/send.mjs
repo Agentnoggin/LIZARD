@@ -3,16 +3,11 @@
 // ai: encodes and paints the test stream or a file picked from this device with no server.
 // ai: For a user the page is a file, several or a folder (bundled as one tar, the C's: sim/ob.mjs bundle): choose or drop them, Start,
 // ai: Fullscreen, Stop, the version picked from the window over
-// ai: the whole ladder (up to 560 sub-channels until 2026-09-29, APP_TOP). The lab's switches are in the folds (Code, Refresh,
-// ai: Performance, Developer Tools; Layout merged into Code 2026-11-13), their ids the URL presets.
+// ai: the whole ladder. Settings are grouped as on desktop. Control IDs also name the URL presets.
 import { init as initOb, bundle } from "../liblizard/sim/ob.mjs";
-import { VERSIONS, NAME, SAMPLES, SPAN, N_FOR, RINGS, RING_DEFAULT, LIZARD_BITMAP, MODULES, OB_QUIET, blocksFor, STEP, BLOCKS_DEFAULT, PAYLOAD, GAP_MODULES } from "../liblizard/sim/ob.mjs";
-import { everyOf, refreshPlaces, REFRESH_MAX } from "../liblizard/sim/ob.mjs";
-import { remember, persist, say, bytes, rate, registerApp, collapser, sideResizer, scrollbarRoom, icon, nameParts, slider, details, chips, greyOut } from "./ui.mjs";
-// ai: the sliders filled to their values as the apps draw them (ui.mjs slider), before the codec's load
-for (const el of document.querySelectorAll('input[type="range"]')) slider(el);
-// ai: the few-choice settings as chips (ui.mjs chips; the inline script drew them before the first paint)
-for (const sel of document.querySelectorAll("select[data-chips]")) chips(sel);
+import { VERSIONS, NAME, SAMPLES, SPAN, N_FOR, RINGS, RING_DEFAULT, LIZARD_BITMAP, MODULES, OB_QUIET, countsForShares, STEP, BLOCKS_DEFAULT, PAYLOAD, GAP_MODULES } from "../liblizard/sim/ob.mjs";
+import { refreshPlaces } from "../liblizard/sim/ob.mjs";
+import { say, bytes, rate, registerApp, toolWindow, icon, nameParts, details, greyOut } from "./ui.mjs";
 
 // The room a format needs holds the codec's margin (src/lizard_phy.h LIZARD_QUIET), and only the codec knows it.
 await initOb();
@@ -41,7 +36,7 @@ function showDetails() {
     return;
   }
   const speed = live && !tabHeld && offeredKBs > 0 ? rate(offeredKBs) : "";
-  if (runTest) { details($("dt"), { name: "Test stream", test: true, spin: !live, rows: [["Speed", speed]] }); return; }
+  if (runTest) { details($("dt"), statsOn() ? { name: "Test stream", test: true, spin: !live, rows: [["Speed", speed]] } : null); return; }
   // ai: the size at the right end of the name's line (2026-11-28, the apps' too, lizard-ui SendRows.details; a Size row before)
   const stats = statsOn(), pass = cycle ? Math.floor(dataSent / cycle) + 1 : 0, rows = [];
   if (stats) rows.push(["Compressed", sentBytes ? bytes(sentBytes) : ""]);
@@ -155,7 +150,7 @@ const rafGaps = [];
 const rafRate = () => { const t = rafGaps.reduce((a, b) => a + b, 0); return t > 0 ? 1000 * rafGaps.length / t : 0; };
 function due(now, next, period) {
   const per = period / tickMs, m = Math.round(per);
-  if (m >= 1 && Math.abs(per - m) <= 0.05 * m) return m === 1 || !lastPaint || Math.round((now - lastPaint) / tickMs) >= m;
+  if ($("vsync").value === "1" && m >= 1 && Math.abs(per - m) <= 0.05 * m) return m === 1 || !lastPaint || Math.round((now - lastPaint) / tickMs) >= m;
   return now >= next - tickMs / 2;
 }
 function pump() {
@@ -219,7 +214,7 @@ async function tryGpu(my, make) {
 }
 async function gpuConfigure(s, codes, gap) {
   const e = await gpuEncoder();
-  const cfg = await e.configure({ spec: s, codes, gap, clock: clockOf() }), key = `${s.n}/${s.span}/${codes}/${codes > 1 ? gap : 0}`;
+  const cfg = await e.configure({ spec: s, codes, gap, clock: clockOf() }), key = `${s.subch}/${s.counts}/${s.span}/${codes}/${codes > 1 ? gap : 0}`;
   cfg.pending = 0; cfg.half = 0;
   if (!checked.has(key)) {
     const blocks = new Uint8Array(codes * cfg.V * cfg.B);
@@ -250,19 +245,8 @@ function gpuGiveUp(e) {
 // ai: sub-channels; the slider (#blocks) is a view over it, kept out of the saved settings. No auto since 2026-11-07 (its
 // ai: first step from 2026-10-05: the largest the room held, sim/ob.mjs pickVersion). The slider commits on
 // ai: release (a re-pick for every step dragged would rebuild the encoder each time).
-function showBlocks() {
-  $("blocks").max = String(VERSIONS[VERSIONS.length - 1] / STEP);   // ai: the C's last version (send.html's first paint takes the same from build/blocks.js)
-  const b = +$("subch").value / STEP;
-  $("blocks").value = String(b);
-  $("blocksOut").textContent = blocksText(b);
-}
-// ai: Bandwidth's value: what the blocks a frame of the slider's size carry under the default senders' layout hold,
-// ai: the subchannels first, "480 subchannels, 26.6 KB" (version 30), whatever Show statistics says (the title Bandwidth
-// ai: since 2026-11-28; Blocks with it on and Density off before; the apps put the bytes beside their Band's blocks,
-// ai: which the page has not); send.html's inline script
-// ai: draws the same before the first paint, from build/blocks.js (the C's counts, written beside build/format.mjs)
+function showBlocks() { LizardBand.setVersion(+$("subch").value / STEP); }
 const statsOn = () => $("stats").value === "1";
-const blocksText = (v) => { const b = blocksFor(STEP * v), kb = `${((b * PAYLOAD) / 1000).toFixed(1)} KB`; return `${(STEP * v).toLocaleString("en-US")} subchannels, ${kb}`; };
 // ai: The labels Show statistics sets (2026-11-07): on, the ring by its cells, 64, 128,
 // ai: 256; off, the ring by its border's look, Thin (the 256, its border 3% of the side), Medium (128) and Thick (64, 9%), in that
 // ai: order. The menu's values stay the cells, so a kept ring and ?ring= presets read alike either way.
@@ -274,7 +258,6 @@ function showStatsLabels() {
   showBlocks();
 }
 $("stats").addEventListener("change", () => { showStatsLabels(); showDetails(); });
-$("blocks").addEventListener("input", () => { $("blocksOut").textContent = blocksText(+$("blocks").value); });
 $("blocks").addEventListener("change", () => { $("subch").value = String(STEP * +$("blocks").value); $("subch").dispatchEvent(new Event("change")); });
 $("subch").addEventListener("change", showBlocks);
 // ai: The page's defaults are 480 sub-channels (version 30) at 60 painted a second (2026-10-01, the night the Android app, its camera's
@@ -302,7 +285,7 @@ function spec() {
   const subch = +$("subch").value, n = N_FOR(subch);
   // ai: The span of the ring Code names, or of the default ring, the same for every picture (sim/ob.mjs
   // ai: RING_DEFAULT).
-  return { n, subch, span: SPAN(n, ringChosen() ?? RING_DEFAULT), bitmap: LIZARD_BITMAP };
+  return { n, subch, counts: LizardBand.counts(subch), span: SPAN(n, ringChosen() ?? RING_DEFAULT), bitmap: LIZARD_BITMAP };
 }
 
 // How large a LIZARD symbol to paint. Nothing comes back from the receiver: a back channel would make the optical
@@ -372,7 +355,9 @@ function layout(n, codes = 1, gpu = false, gap = 0) {
     // interpolates, so no ring is lost; squeezing DOWN below the format's room (ROOM_FOR) would throw the outer rings
     // away, which is most of the payload (a Density chosen larger than the room does it; #tx says so).
     const mode = FIT, whole = Math.max(1, Math.floor(room / n));
-    const scale = mode === "fit" ? 1 : whole, css = mode === "whole" ? n * scale : room;
+    const native = $("scaling").value === "none";
+    const scale = native || mode === "fit" ? 1 : whole;
+    const css = native ? Math.min(n, room) : mode === "whole" ? n * scale : room;
     cv.width = fw * scale; cv.height = n * scale;
     cv.style.width = `${(fw * css / n) / dpr}px`; cv.style.height = `${css / dpr}px`;
     cv.style.imageRendering = "auto";
@@ -414,8 +399,9 @@ const isTest = () => $("payload").value === "test";
 // ai: offered in Start's place, the same slot, so the controls keep their height), and an error (red, until the next
 // ai: start or pick).
 function showReady() {
-  const f = chosen;
-  $("go").hidden = false; $("go").disabled = !isTest() && !f; $("stop").hidden = true;
+  $("go").hidden = false; $("go").disabled = !LizardBand.whole() || (!isTest() && !chosen); $("stop").hidden = true;
+  greyOut($("testRow"), false);
+  greyOut($("sourceRow"), isTest());
   document.body.classList.remove("busy");
   showChoice(false); showDetails(); showErr("");
   // ai: the choice's size is the upload card's head's ("2 items · 4.4 GB", 2026-11-07; a line under the card named it
@@ -437,12 +423,12 @@ function hold(p) {
 let railKey = "", drawFps = 0;
 // ai: a symbol's new blocks a frame on average under Refresh (a block at a place of delay k counts 1 / k; all of them at
 // ai: 1, the default): the places' delays the C's (ob.mjs refreshPlaces), read again only when the format or the delays move
-let freshKey = "", freshN = 0;
+let freshSpec, freshN = 0;
 function freshBlocks() {
-  const every = refreshOf(), key = shown ? `${shown.subch}|${cfg.blocksPerFrame}|${every}` : "";
-  if (key !== freshKey) {
-    const places = shown ? refreshPlaces(shown.subch, cfg.blocksPerFrame, every) : null;
-    freshKey = key; freshN = places ? places.reduce((n, e) => n + 1 / e, 0) : cfg.blocksPerFrame;
+  if (shown !== freshSpec) {
+    const places = refreshPlaces(shown.subch, cfg.blocksPerFrame, refreshOf(), false, shown.counts);
+    freshSpec = shown;
+    freshN = places ? places.reduce((n, e) => n + 1 / e, 0) : cfg.blocksPerFrame;
   }
   return freshN;
 }
@@ -463,6 +449,8 @@ function showRail() {
 function showRunning() {
   $("go").hidden = true; $("go").disabled = true; $("stop").hidden = false;
   document.body.classList.add("busy");
+  greyOut($("testRow"), true);
+  greyOut($("sourceRow"), true);
   say($("state"), ""); showErr(""); showDetails();
 }
 // ai: Every error ends here: the stream stops, what went wrong is said in a popup (#errDlg, 2026-11-07, the apps'
@@ -514,7 +502,7 @@ document.addEventListener("visibilitychange", () => {
 async function start() {
   stop();
   const test = isTest(), file = test ? null : chosen;
-  if (!test && !file) { showReady(); return; }
+  if (!LizardBand.whole() || (!test && !file)) { showReady(); return; }
   const what = test ? "" : file.name, my = gen;
   running = true; runPick = file && !file.failed ? file.pick : null; runName = what;
   runTest = test; runFiles = file?.bundled ? file.files : 1; fileBytes = file?.size ?? 0; sentBytes = file?.sent ?? 0; passTime = 0;
@@ -575,7 +563,7 @@ async function start() {
   // What the window chose, so the guess is visible rather than implied. The capture is an assumption, not a measurement.
   const auto = () => {
     const r = room(), squeezed = SAMPLES(shown.n, ringOf(shown)) > r;
-    return `\n${NAME(shown.subch)} (${blocksFor(shown.subch)} blocks), picture ${shown.n} samples in the ${RINGS[ringOf(shown)]}-cell ring` +
+    return `\n${NAME(shown.subch)} (${cfg.blocksPerFrame} blocks), picture ${shown.n} samples in the ${RINGS[ringOf(shown)]}-cell ring` +
       (squeezed ? `\nshown at ${(r / SAMPLES(shown.n, ringOf(shown))).toFixed(2)} device px a sample, so the page is downscaling. That is fine while it AVERAGES; painting nearest drops samples.` : "");
   };
   // ai: The test stream starts at a random id each start (under 2^30, clear of the control ids), so a receiver that saw an
@@ -703,7 +691,7 @@ async function repick() {
 }
 async function repickOnce() {
   const my = gen, s = spec(), codes = codesOf(), gap = gapOf();
-  if (s.n === shown.n && s.subch === shown.subch && s.span === shown.span && codes === cfg.codes && (codes < 2 || gap === cfg.gap)) return;   // same code: the layout refresh above was the whole job
+  if (s.n === shown.n && s.subch === shown.subch && s.span === shown.span && String(s.counts) === String(shown.counts) && codes === cfg.codes && (codes < 2 || gap === cfg.gap)) return;   // same code: the layout refresh above was the whole job
   respecPending = true;
   // ai: Under the GPU encoder the new format's configuration is made (and checked, the first time) before a frame is
   // ai: asked for under it; the frames already asked for present from the old one's slots.
@@ -851,6 +839,7 @@ function renderPick() {
 }
 function showChoice(painting) {
   $("pick").hidden = painting || isTest();
+  main.classList.toggle("testing", !painting && isTest());
   canvas.parentElement.style.background = painting ? hexOf(paperOf()) : "";   // ai: the code's paper round it (Colours)
   renderPick();
 }
@@ -981,93 +970,38 @@ function walkIn(roots, why) {
   });
 }
 
-// ai: Fullscreen: body.full shows <main> alone (the room grows, the ResizeObserver re-picks), and the page asks for
-// ai: real fullscreen where there is one. Its end, by Escape or the browser, clears body.full through fullscreenchange
-// ai: (until 2026-09-26 the first Escape left body.full set); Escape or F leaves too. Where there is no Fullscreen API
-// ai: (an iPhone) or it is refused, body.full alone is the fallback.
-const fsElement = () => document.fullscreenElement ?? document.webkitFullscreenElement ?? null;
-function enterFull() {
-  document.body.classList.add("full"); image = null;
-  const el = document.documentElement, ask = el.requestFullscreen ?? el.webkitRequestFullscreen;
-  try { Promise.resolve(ask?.call(el)).catch(() => {}); } catch {}
-}
-function leaveFull() {
-  document.body.classList.remove("full"); image = null;
-  const quit = document.exitFullscreen ?? document.webkitExitFullscreen;
-  if (fsElement()) try { Promise.resolve(quit?.call(document)).catch(() => {}); } catch {}
-}
-for (const ev of ["fullscreenchange", "webkitfullscreenchange"]) document.addEventListener(ev, () => { if (!fsElement()) leaveFull(); });
-$("fs").onclick = enterFull;
-// ai: the sidebar collapser (ui.mjs): <main> grows, and the ResizeObserver re-picks as for Fullscreen
-collapser($("collapse"), "send:collapsed");
-// ai: The column's floor (the PC's RowFloor): the sending row, Start or Pause (the longer) and Fullscreen, each its
-// ai: label's width, with no word broken, beside the pane's scrollbar (shown once the folds overflow it) and inside the
-// ai: column's border (Stop, Resume and Fullscreen until 2026-11-28: Resume a button gone with Pause on 2026-11-27).
-// ai: Without the scrollbar's room the row had 1 px to spare in the default column on Linux, and Fullscreen wrapped
-// ai: to a second row under Windows' 17 px scrollbar.
-function rowFloor() {
-  const b = getComputedStyle($("fs")), side = getComputedStyle($("side")), row = getComputedStyle($("fs").parentElement);
-  const c = (rowFloor.ctx ??= document.createElement("canvas").getContext("2d"));
-  c.font = `${b.fontStyle} ${b.fontWeight} ${b.fontSize} ${b.fontFamily}`;
-  const w = (label) => c.measureText(label).width + parseFloat(b.paddingLeft) + parseFloat(b.paddingRight);
-  return Math.ceil(Math.max(w("Start"), w("Pause")) + w("Fullscreen") + (parseFloat(row.columnGap) || 0) + parseFloat(side.paddingLeft) + parseFloat(side.paddingRight)
-    + scrollbarRoom($("pane")) + (parseFloat(getComputedStyle($("col")).borderRightWidth) || 0));
-}
-sideResizer("send:side", rowFloor, "send:collapsed");   // ai: the column's edge dragged to resize it (2026-10-05); <main> re-picks as for a resized window
-// ai: A tap on the code in full screen does nothing (2026-10-24), except in the fallback, body.full with no browser full
-// ai: screen behind it, where a phone has no Escape and the tap is the only way back. The File tile opens the picker
-// ai: (until 2026-10-26 a tap on the middle did).
-main.addEventListener("click", () => {
-  if (document.body.classList.contains("full") && !fsElement()) leaveFull();
+toolWindow({
+  toggle: startStop,
+  stop: () => { if (running) startStop(); },
+  open: () => { if (!isTest()) $("file").click(); },
 });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && document.body.classList.contains("full")) leaveFull(); });
-// ai: Keys as video players have them (2026-10-23): Space, K or the media play key Start and Stop (startStop), F full screen
-// ai: and back (Escape leaves, above), the media key Stop stops, Ctrl+O (Cmd+O) adds files where files are sent. None
-// ai: while a dialog is open or a menu or text field has the keys, nor with a modifier but Ctrl+O's, nor as a held key
-// ai: repeats; Space on a focused button is the hotkey, not a press of that button.
-document.addEventListener("keydown", (e) => {
-  if (e.repeat || e.defaultPrevented || document.querySelector("dialog[open]")) return;
-  const t = e.target, typing = t instanceof HTMLElement && (t.isContentEditable || t.tagName === "SELECT" || t.tagName === "TEXTAREA" ||
-    (t.tagName === "INPUT" && !["range", "checkbox", "radio", "button"].includes(t.type)));
-  if (typing) return;
-  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && key === "o") {
-    e.preventDefault();
-    if ($("payload").value !== "test") $("file").click();
-    return;
-  }
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
-  if (key === " " || key === "k" || key === "MediaPlayPause") { e.preventDefault(); startStop(); }
-  else if (key === "f") { e.preventDefault(); if (document.body.classList.contains("full")) leaveFull(); else enterFull(); }
-  else if (key === "MediaStop" && running) { e.preventDefault(); stop(); showReady(); }
-});
+$("scaling").onchange = () => { image = null; };
 // ai: Another encoder asked for: the run starts again under it, and auto tries the GPU again.
 $("enc").onchange = () => { gpuOff = null; showEnc(); if (running) go(); };
 // ai: One code or two changes the room a symbol has, so it re-picks as a resize does; so does another version or ring
 // ai: (2026-10-01: until then they waited for the next start or resize).
 $("codes").onchange = () => { image = null; showMargin(); roomChanged(); };
 $("subch").onchange = $("ring").onchange = () => roomChanged();
-// ai: the display fps slider's label (2026-10-02, a slider 1 to 60 in place of the number box): live while it is dragged,
-// ai: and the page's pace and the word's rate follow it as they followed the box (both read #fps as they go)
-const showFps = () => { $("fpsOut").textContent = `${+$("fps").value}`; };   // ai: "FPS" over the bare count (2026-10-05; "Pictures a second", "60 a second" before)
-for (const ev of ["input", "change"]) $("fps").addEventListener(ev, showFps);
-$("fps").addEventListener("change", () => sendClock());
-// ai: Refresh's delays (2026-11-17; the C's rule, ob.mjs Refresh over core/tx/refresh.h; the native sender's setRefresh; Rate refresh's four 1-to-4 sliders
-// ai: of 2026-11-12 before): FPS is the clock, and four sliders 1 to 30 the pictures between new blocks of 6/7, 3/4, 2/3
-// ai: and 1/2 (6/7 and 3/4 on one from 2026-11-17 to 11-22, while their tails carried the pilots), each label the bare
-// ai: count as FPS's; kept as the other settings (send:<id>). A release tells the worker the four, which applies them
-// ai: from the next frame it makes; every start sends them too.
-const REFRESH = ["refresh845", "refresh823", "refresh67", "refresh34", "refresh23", "refresh12"];   // ai: a slider a tier, inner first (sim/ob.mjs TIER_RATES)
-const refreshOf = () => everyOf(REFRESH.map((id) => $(id).value));
-// ai: the sender's clock every frame's word states (src/fmt.h, 2026-11-22): the FPS asked and the largest Refresh delay
-const clockOf = () => [Math.max(1, Math.min(240, Math.round(+$("fps").value) || 60)), Math.max(...refreshOf())];
-const sendClock = () => { const k = clockOf(); sw?.postMessage({ type: "clock", clock: k }); if (genc && gcfg) genc.setClock(...k).catch(gpuGiveUp); };
-const showRefresh = () => { const e = refreshOf(); REFRESH.forEach((id, g) => { $(`${id}Out`).textContent = `${e[g]}`; }); };
-for (const id of REFRESH) {
-  $(id).max = String(REFRESH_MAX);   // ai: the word's largest delay (src/fmt.h OB_FMT_DELAY_MAX; send.html's max the same)
-  $(id).addEventListener("input", showRefresh);
-  $(id).addEventListener("change", () => { showRefresh(); sw?.postMessage({ type: "refresh", every: refreshOf() }); sendClock(); });
-}
+const refreshOf = () => LizardBand.every;
+const clockOf = () => [+$("fps").value, Math.max(...refreshOf())];
+const sendClock = () => {
+  const k = clockOf();
+  sw?.postMessage({ type: "clock", clock: k });
+  if (genc && gcfg) genc.setClock(...k).catch(gpuGiveUp);
+};
+$("fps").addEventListener("change", sendClock);
+LizardBand.connect({
+  countsForShares,
+  changed(whole) {
+    if (!running) showReady();
+    else if (whole) roomChanged();
+  },
+  refresh() {
+    freshSpec = null;
+    sw?.postMessage({ type: "refresh", every: refreshOf() });
+    sendClock();
+  },
+});
 // ai: the size slider (sizeOf): its label live while dragged, the room changed on release
 const showSize = () => { $("sizeOut").textContent = `${Math.round(sizeOf() * 100)}%`; };
 $("size").addEventListener("input", showSize);
@@ -1131,14 +1065,6 @@ function paintSurround() {
   } else one(kind);
 }
 new ResizeObserver(paintSurround).observe(bgc.parentElement);
-// ai: Any control can be preset from the URL: send.html?payload=test&subch=512&fps=30&auto (&bg=noise&bgseed=3 for a
-// ai: surround). The file input is not one: a page cannot be handed a file by its URL.
-// ai: The folds' controls as the user last left them (localStorage, since 2026-09-29), then
-// ai: the URL's presets over them for this load; Developer Tools' payload among them (there since 2026-10-03)
-// ai: Show statistics kept under the receiver's key (data-shared, recv:stats): one switch for both pages
-for (const el of document.querySelectorAll("#settings select, #settings input")) if (el.type !== "file" && !("view" in el.dataset)) persist(el, el.dataset.shared || `send:${el.id}`);
-// ai: a menu takes a preset only where it is one of its options (?ring=auto, from before the menu lost its auto, keeps the default)
-for (const [k, v] of URLP) { const el = $(k); if (el && "value" in el && el.type !== "file" && (el.tagName !== "SELECT" || [...el.options].some((o) => o.value === v))) el.value = v; }
 // ai: Code's Colours (2026-11-16, the apps' lizard-ui Colours, two tiles filled with their colours): the code's ink (Primary: the
 // ai: dark modules and the border) and its paper (Secondary: the light, the quiet zone and the area round the code), kept
 // ai: in the hidden #ink and #paper (persisted as the other controls, ?ink= and ?paper= presets as theirs); the worker's
@@ -1240,12 +1166,8 @@ if (!VERSIONS.includes(+$("subch").value)) {
 }
 showStatsLabels();
 showEnc();
-showFps();
-showRefresh();
 showSize();
 showMargin();
-// ai: each fold's open state its own, kept as send:<id> (the folds by topic since 2026-11-12; one Settings fold, send:dev, before)
-for (const d of document.querySelectorAll("#settings>details")) remember(d, `send:${d.id}`);
 paintSurround();
 showReady();
 if (URLP.has("auto")) go();

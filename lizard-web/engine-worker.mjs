@@ -9,7 +9,7 @@
 // ai: into the received files by the C (lizard-files/<id>/data and meta.json, a packed one unpacked: core/tx/pack.h).
 // ai: The page keeps its frames' path (a VideoFrame transferred here, its crop copied into the shared heap by copyTo,
 // ai: vframes.mjs lumaOf), its tracker and its stats row; this worker answers each frame.
-// ai: The GPU decoder (2026-12-28; config's gpu, then { type: "gpu", on }): the device asked for, the tree fetched (gen's
+// ai: The GPU decoder (2026-12-28; config's gpu, then settings): the device asked for, the tree fetched (gen's
 // ai: out/web/tree.tar, every variant's, the engine picking the device's best as the apps do), the engine's GPU receiver made and turned on this
 // ai: thread's event loop (engine.cpp lizw_rx_step: its trial, then its batches) as long as it lives; the C decodes
 // ai: until its trial passes and again where it fails. { type: "decoder", decoder: "cpu" | "gpu", why } on each change.
@@ -17,8 +17,8 @@
 // ai:     verify } (a VideoFrame and its crop in display pixels), { type: "frame", tag, rgba | luma, w, h, axis, verify }
 // ai:     (a canvas grab's RGBA, a file's luma; transferred); { type: "lost", repeatShare } (a frame lost to busy
 // ai:     decoders); { type: "tick", busySkips } (a second); { type: "release" } (the camera stopped for a file in:
-// ai:     the finished transfers' TOIs let go, the same file at a later Start received again); { type: "gpu", on } (GPU
-// ai:     acceleration switched)
+// ai:     the finished transfers' TOIs let go, the same file at a later Start received again); { type: "settings", gpu, smart,
+// ai:     batch, fileGb } for live changes and { type: "start", ... } before each new input
 // ai:   engine to page: { type: "ready", size, ceiling, store, storeWhy, frames }; { type: "result", tag, found, seen,
 // ai:     bad, test, judged, fresh, ms, quad, fmt, blocks, size, heap, levels, probe, vf } a frame decoded; { type: "busy",
 // ai:     tag } a frame no decoder took (lost) or { type: "busy", tag, noFrames } one whose VideoFrame could not be read;
@@ -51,8 +51,7 @@ async function config(c) {
   rx = withStr([store], (p) => M._lizw_rx_new(p, c.workers ?? 0, c.ceiling ?? 0));
   if (!rx) throw new Error("the receiver's engine was not made");
   globalThis.lizwWake = drain;
-  gpuWant = !!c.gpu;
-  if (gpuWant) startGpu();
+  settings(c);
   postMessage({ type: "ready", size: M._lizw_rx_size(rx), ceiling: M._lizw_rx_ceiling(rx), store: store ? "opfs" : "memory", storeWhy, frames: typeof VideoFrame === "function" });
 }
 
@@ -134,6 +133,27 @@ function step() {
     if (state < 0) postMessage({ type: "decoder", decoder: "cpu", why: M.UTF8ToString(M._lizw_rx_gpu_why(rx)) });
   }
   if (ms >= 0) turn(ms);
+}
+let smart = true, batch = 32, fileGb = 0;
+function settings(c) {
+  if (c.smart !== undefined && smart !== c.smart) {
+    // A GPU receiver's stop rule is compiled into its decoder. Keep the
+    // transfer and the CPU pool alive while starting the new configuration.
+    if (M._lizw_rx_gpu_state(rx) > 0) gpuSwitch(false);
+    smart = c.smart;
+    M._lizw_rx_smart(rx, +smart);
+  }
+  if (c.batch !== undefined && batch !== c.batch) {
+    batch = c.batch;
+    M._lizw_rx_batch(rx, batch);
+  }
+  // Reapply at Start, as Session::applyLimit does. This also lets the
+  // storage layer open a previously refused transfer on a fresh header.
+  if (c.type === "start" || (c.type === "settings" && fileGb !== c.fileGb)) {
+    fileGb = c.fileGb;
+    M._lizw_rx_limit(rx, fileGb);
+  }
+  gpuSwitch(!!c.gpu);
 }
 function gpuSwitch(on) {
   if (on === gpuWant) return;
@@ -217,6 +237,7 @@ function offer(f) {
 async function handle(m) {
   if (m.type === "config") return config(m);
   if (!rx) return m.frame?.close();
+  if (m.type === "settings" || m.type === "start") return settings(m);
   if (m.type === "frame") return frame(m);
 }
 onmessage = ({ data: m }) => {

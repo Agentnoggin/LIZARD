@@ -236,7 +236,7 @@ export class GpuEncoder {
     // ai: whether or not this configuration comes to be.
     codec.lizard?.free();
     codec.lizard = null;
-    const fc = new Lizard(n, subch, 1, { span });
+    const fc = new Lizard(n, subch, 1, { span, counts: spec.counts });
     fc.setClock(...clock);   // ai: the sender's clock the border's word states (src/fmt.h): fps, the places' largest delay
     let c = null;
     try {

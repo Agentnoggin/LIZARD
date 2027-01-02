@@ -66,7 +66,7 @@ import { extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { init as initOb, bundle, Lizard, LizardAny, blockJudge, streamMatches, idGet, ID_BYTES } from "../liblizard/sim/ob.mjs";
 import { Sender, Receiver, ID_HEADER, PAYLOAD, BLOCK, blake3, hex, isControlId, idSbn, idPut } from "../liblizard/sim/ob.mjs";
-import { N_FOR, NAME, SPAN, RING_DEFAULT, LIZARD_BITMAP, MODULES, OB_QUIET, blocksFor, subchOf, versionOf } from "../liblizard/sim/ob.mjs";
+import { N_FOR, NAME, SPAN, RING_DEFAULT, LIZARD_BITMAP, MODULES, OB_QUIET, blocksFor, countsForShares, subchOf, versionOf } from "../liblizard/sim/ob.mjs";
 import { tabs, open, evaluate, navigate } from "./phone.mjs";
 
 const ROOT = resolve(fileURLToPath(new URL("./..", import.meta.url))), PAD = 32, FPS = 24, FILE_BYTES = 50000, GRABS = 60, GPU = process.env.ENC === "gpu";
@@ -289,12 +289,13 @@ async function workerBatch(base64, gpu = false) {
 const faults = [];
 // ai: 496 (version 31, an odd version, 60 blocks under the default senders' layout): set as the slider sets it (488, version 61 of
 // ai: the 8-sub-channel ladder, from 2026-10-01 to 2026-10-29)
-for (const c of [{ subch: 96 }, { subch: 64 }, { subch: 496 }, { subch: 96, file: true }, { subch: 96, file: true, big: true }, { subch: 96, file: true, prose: true }, { subch: 96, file: true, bundle: "files" }, { subch: 96, file: true, bundle: "folder" }, { subch: "default" }, { subch: 480, margin: 20 }, { subch: 272, codes: 2 }, { subch: 272, codes: 2, spacing: 4 }, { subch: 272, codes: 2, spacing: 44, respacing: 8 }, { subch: 480, midStream: true }]) {
+for (const c of [{ subch: 96 }, { subch: 64 }, { subch: 496 }, { subch: 480, shares: [100, 100, 200, 200, 200, 200] }, { subch: 96, file: true }, { subch: 96, file: true, big: true }, { subch: 96, file: true, prose: true }, { subch: 96, file: true, bundle: "files" }, { subch: 96, file: true, bundle: "folder" }, { subch: "default" }, { subch: 480, margin: 20 }, { subch: 272, codes: 2 }, { subch: 272, codes: 2, spacing: 4 }, { subch: 272, codes: 2, spacing: 44, respacing: 8 }, { subch: 480, midStream: true }]) {
   const codes = c.codes ?? 1;
   const bun = c.bundle ? BUNDLES[c.bundle] : null;
   let name = `${c.subch === "default" ? "the page's default" : `${c.subch} sub-channels`}${bun ? `, ${bun.made.name} (${bun.made.files} files, ${bun.bytes.length} B)` : c.big ? `, a ${bigBytes.length} B file of 2 source blocks` : c.prose ? `, ${proseBytes.length} B of prose, packed` : c.file ? `, a ${FILE_BYTES} B file` : ", test stream"}${c.margin !== undefined ? `, margin ${c.margin}` : ""}${c.spacing !== undefined ? `, spacing ${c.spacing}` : ""}`;
+  if (c.shares) name += ", custom band";
   whUpload = "";
-  await navigate(s, `http://127.0.0.1:${HTTP}/lizard-web/${process.env.APP ? "app/" : ""}send.html?${c.subch === "default" ? `fps=${FPS}&payload=test&auto` : `subch=${c.subch}&fps=${FPS}${c.file ? "&payload=file&seed=198729" : "&payload=test&auto"}`}${codes > 1 ? `&codes=${codes}` : ""}${c.margin !== undefined ? `&margin=${c.margin}` : ""}${c.spacing !== undefined ? `&spacing=${c.spacing}` : ""}${GPU ? "&enc=gpu" : ""}`);
+  await navigate(s, `http://127.0.0.1:${HTTP}/lizard-web/${process.env.APP ? "app/" : ""}send.html?${c.subch === "default" ? `fps=${FPS}&payload=test&stats=1&auto` : `subch=${c.subch}&fps=${FPS}${c.file ? "&payload=file&seed=198729" : "&payload=test&stats=1&auto"}`}${codes > 1 ? `&codes=${codes}` : ""}${c.margin !== undefined ? `&margin=${c.margin}` : ""}${c.spacing !== undefined ? `&spacing=${c.spacing}` : ""}${c.shares ? "&shares=" + encodeURIComponent(JSON.stringify(c.shares)) : ""}${GPU ? "&enc=gpu" : ""}`);
   if (c.file) {
     // ai: The file picked as a user picks one: into the file input, then the start button.
     const doc = await s.send("DOM.getDocument"), { nodeId } = await s.send("DOM.querySelector", { nodeId: doc.root.nodeId, selector: bun?.input ?? "#file" });
@@ -385,6 +386,11 @@ for (const c of [{ subch: 96 }, { subch: 64 }, { subch: 496 }, { subch: 96, file
   if (!!whUpload !== (GPU && !!c.file)) faults.push(`${name}: unexpected Wirehair packet backend (${whUpload || "worker"})`);
   if (!enc.ok) faults.push(`${name}: the encoder is not the one asked for: ${enc.line}, read off #${g.which}`);
   if (!wordOk) faults.push(`${name}: the word is not version ${v} at ${FPS} fps`);
+  if (c.shares) {
+    const expected = countsForShares(subch, c.shares);
+    if (r.fmt?.count.join() !== expected.join() || r.seen !== expected.reduce((a, b) => a + b))
+      faults.push(`${name}: expected ${expected} from the decoded frame, got ${r.fmt?.count}`);
+  }
   if (!blocksOk) faults.push(`${name}: ${r.seen} blocks, ${r.bad} bad`);
   if (r.n !== N_FOR(subch)) faults.push(`${name}: registered at n = ${r.n}`);
   if (!stateOk) faults.push(`${name}: the block says ${JSON.stringify(g.dt)}${g.state ? `, the state line "${g.state}"` : ""}`);

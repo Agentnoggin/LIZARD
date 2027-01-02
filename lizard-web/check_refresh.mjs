@@ -13,7 +13,7 @@
 // ai:   5. everyOf's bounds (REFRESH_MAX the word's largest delay); refreshPlaces over real formats (every fifth version
 // ai:      from version 1, 16 sub-channels): each place its tier's rate's delay, the tiers' counts in order from the 6/7 out.
 // ai: node lizard-web/check_refresh.mjs (about a second). Exit 1 on a failure.
-import { init, Refresh, refreshPlaces, everyOf, REFRESH_MAX, tiersFor, blocksFor, VERSIONS } from "../liblizard/sim/ob.mjs";
+import { init, Refresh, refreshPlaces, everyOf, REFRESH_MAX, tiersFor, blocksFor, countsFor, countsForShares, VERSIONS } from "../liblizard/sim/ob.mjs";
 
 await init();
 let failed = 0, passed = 0;
@@ -110,6 +110,22 @@ check(REFRESH_MAX === 30 && everyOf([0, REFRESH_MAX + 7, "3", NaN]).join() === `
   }
   check(bad === 0, `refreshPlaces over ${n} formats, every fifth from ${VERSIONS[0]} sub-channels: each place its tier's delay, the tiers' counts in order from the 8-PSK 4/5 out (${bad} wrong)`);
   check(refreshPlaces(480, blocksFor(480) + 1, every) === null && refreshPlaces(17, 4, every) === null, "refreshPlaces refuses a count its layout does not lay and a count that is no format");
+}
+
+// The split comes from the same codec call as the desktop Band editor.
+{
+  check(VERSIONS.every((n) => countsForShares(n, [0, 0, 390, 260, 150, 200]).join() === countsFor(n).join()),
+    "the default shares reproduce every version's default layout");
+  const split = countsForShares(480, [100, 100, 200, 200, 200, 200]);
+  const n = split.reduce((a, b) => a + b), r = new Refresh(), take = (n) => new Float64Array(n);
+  r.setFormat(480, n, false, split);
+  r.setEvery([1, 2, 3, 4, 5, 6]);
+  r.next(0, n, take);
+  const fresh = r.next(2, n, take).fresh;
+  check(split.every((k) => k > 0) && fresh.every((v, i) => v === +(i < split[0] + split[1])),
+    "a live refresh change holds the right blocks in a six-rate band");
+  r.setFormat(480, blocksFor(480));
+  check(r.places.join() === refreshPlaces(480, blocksFor(480), r.every).join(), "reset releases the custom band");
 }
 
 console.log(`${passed} ok${failed ? `, ${failed} FAILED` : ", all passed"}`);

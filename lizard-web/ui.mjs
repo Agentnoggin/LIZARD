@@ -1,104 +1,5 @@
 // ai: The helpers every LIZARD page shares, for the parts in ui.css. Page-only: no worker imports this.
 
-// ai: remember(details, key): keeps a <details>' open state across reloads (a phone session is a series of reloads).
-// ai: Storage can throw (a private window, blocked site data); the page then opens as its markup says.
-// ai: collapser(button, key): the tool pages' sidebar collapser (2026-10-02): body.collapsed toggled and kept under key (each
-// ai: page's inline script restores it before the first paint); landscape only, ui.css draws the rail.
-export function collapser(button, key) {
-  const show = () => {
-    const on = document.body.classList.contains("collapsed");
-    button.title = on ? "Show sidebar" : "Hide sidebar"; button.setAttribute("aria-expanded", String(!on));
-  };
-  try { document.body.classList.toggle("collapsed", localStorage.getItem(key) === "1"); } catch {}
-  show();
-  button.addEventListener("click", () => {
-    const on = document.body.classList.toggle("collapsed");
-    try { localStorage.setItem(key, on ? "1" : "0"); } catch {}
-    show();
-  });
-}
-
-// ai: sideResizer(key, floor, shutKey): the landscape column's width set by dragging its edge (2026-10-05, as the Android
-// ai: app's; a mouse's alone since 2026-11-01, ui.css): a strip on the column's right edge (.side-edge), dragged sideways,
-// ai: sets --side, within 180 px (or floor(), px, where a page gives one: the least its content needs with no word
-// ai: broken, read at each drag's start and at the restore; recv.mjs actionsFloor) and three fifths of the window; kept
-// ai: under `key` on release (each page's inline script restores it before the first paint). An editor's sash: dragged
-// ai: under half the floor the column closes to the rail (body.collapsed, kept under shutKey as the collapser keeps
-// ai: it), and dragged back over it opens again at the floor or wider; the width kept is the last open one. The
-// ai: default width (ui.css --side, 20rem) is held to the floor as well, through --side-floor. The sender re-picks as
-// ai: it does for a resized window.
-export const SIDE_MIN = 180, sideClamp = (px, min = SIDE_MIN) => Math.max(min, Math.min(px, innerWidth * 0.6));
-// ai: scrollbarRoom(el): the width a scrollbar takes beside the content of a column scrolling in el (15 px in Chrome on
-// ai: Linux, 17 on Windows; 0 where scrollbars overlay the content). A floor counts it, since a fold opened can show
-// ai: the scrollbar at any time.
-export function scrollbarRoom(el) {
-  const p = document.createElement("div");
-  p.style.cssText = "position:absolute;visibility:hidden;width:100px;height:50px;overflow-y:scroll";
-  el.append(p);
-  const w = p.offsetWidth - p.clientWidth;
-  p.remove();
-  return w;
-}
-export function sideResizer(key, floor, shutKey) {
-  const root = document.documentElement, edge = document.createElement("div"), lo = () => Math.max(SIDE_MIN, floor?.() || 0);
-  edge.className = "side-edge";
-  edge.setAttribute("role", "separator"); edge.setAttribute("aria-orientation", "vertical"); edge.setAttribute("aria-label", "Sidebar width");
-  document.body.append(edge);
-  // ai: lit after 300 ms under the pointer (the apps' SideEdge hoverLit), unlit as it leaves; a drag lights it at once (ui.css)
-  let lit = 0;
-  const light = (on) => { edge.classList.toggle("lit", on); document.body.classList.toggle("edge-lit", on); };   // ai: body's for the column's scrollbar (ui.css)
-  edge.addEventListener("pointerenter", () => { clearTimeout(lit); lit = setTimeout(() => light(true), 300); });
-  edge.addEventListener("pointerleave", () => { clearTimeout(lit); light(false); });
-  const restore = () => {
-    const min = lo();
-    root.style.setProperty("--side-floor", `${min}px`);
-    try { const v = +localStorage.getItem(key); if (v > 0) root.style.setProperty("--side", `${sideClamp(v, min)}px`); } catch {}
-  };
-  restore();
-  document.fonts?.ready.then(restore);   // ai: a floor measured in the page's font: again once it is loaded (ui.css, Inter)
-  edge.addEventListener("pointerdown", (e) => {
-    e.preventDefault();
-    edge.setPointerCapture(e.pointerId);
-    document.body.classList.add("resizing");
-    const min = lo(), move = (m) => {
-      const shut = m.clientX < min / 2;
-      if (shut !== document.body.classList.contains("collapsed")) {
-        document.body.classList.toggle("collapsed", shut);
-        try { localStorage.setItem(shutKey, shut ? "1" : "0"); } catch {}
-      }
-      if (!shut) root.style.setProperty("--side", `${sideClamp(m.clientX, min)}px`);
-    };
-    const up = () => {
-      for (const [t, f] of [["pointermove", move], ["pointerup", up], ["pointercancel", up]]) edge.removeEventListener(t, f);
-      document.body.classList.remove("resizing");
-      try { localStorage.setItem(key, String(parseFloat(root.style.getPropertyValue("--side")) || "")); } catch {}
-    };
-    for (const [t, f] of [["pointermove", move], ["pointerup", up], ["pointercancel", up]]) edge.addEventListener(t, f);
-  });
-}
-
-export function remember(details, key) {
-  try { const v = localStorage.getItem(key); if (v !== null) details.open = v === "1"; } catch {}
-  details.addEventListener("toggle", () => { try { localStorage.setItem(key, details.open ? "1" : "0"); } catch {} });
-}
-
-// ai: persist(el, key): keeps a setting's value across reloads in localStorage (2026-09-29), a
-// ai: <select> or an <input>: restored now where the saved value is one it can take (one of a select's options), saved
-// ai: whenever the user changes it (a page's own assignments fire no change and save nothing). A page presets from its
-// ai: URL after this, so a URL still wins for that load. restoreSaved(el, key): the restore alone, for a select whose
-// ai: options come later (the receiver's camera list). Storage that throws (a private window, blocked site data) keeps nothing.
-export function restoreSaved(el, key) {
-  try {
-    const v = localStorage.getItem(key);
-    if (v === null) return;
-    if (el.tagName === "SELECT" ? [...el.options].some((o) => o.value === v) : el.type !== "file") el.value = v;
-  } catch {}
-}
-export function persist(el, key) {
-  restoreSaved(el, key);
-  el.addEventListener("change", () => { try { localStorage.setItem(key, el.value); } catch {} });
-}
-
 // ai: say(el, text, tone): sets one status line; tone "bad" or "good" colours it, anything else leaves it black.
 export function say(el, text, tone = null) {
   el.textContent = text;
@@ -270,18 +171,6 @@ export function about(el, failed = false) {
   ].filter(Boolean));
 }
 
-// ai: slider(el): a range input's fill (ui.css input[type=range], the apps' Bar) kept at its value: --f, the value's
-// ai: fraction of its range, set at each input and at each assignment of value by a page (an own-property setter over
-// ai: the prototype's), so a value a page sets fills as one dragged does.
-export function slider(el) {
-  const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
-  const fill = () => { const lo = +el.min || 0, hi = el.max === "" ? 100 : +el.max, v = +d.get.call(el); el.style.setProperty("--f", String(hi > lo ? Math.max(0, Math.min(1, (v - lo) / (hi - lo))) : 0)); };
-  Object.defineProperty(el, "value", { configurable: true, get() { return d.get.call(this); }, set(v) { d.set.call(this, v); fill(); } });
-  el.addEventListener("input", fill);
-  el.slide = fill;   // ai: for a page that moves min or max
-  fill();
-}
-
 // ai: greyOut(row, off): grey, never hide (2026-11-18, lizard-ui Settings.kt greyed): a setting that does not apply now
 // ai: keeps its row and its value, its title faded (.greyed) and its controls disabled; only the controls this greyed
 // ai: are enabled again (a select disabled for its own reason, Phase lock's "Not supported", stays so).
@@ -291,52 +180,6 @@ export function greyOut(row, off) {
     if (off && !el.disabled) { el.disabled = true; el.dataset.greyed = "1"; }
     else if (!off && el.dataset.greyed) { el.disabled = false; delete el.dataset.greyed; }
   }
-}
-
-// ai: chips(sel): a choice among a few as the apps' chips (lizard-ui Parts.kt Chip, 2026-11-10; the rule: a few fixed
-// ai: choices chips, a spectrum a slider, a menu the last resort). The <select data-chips> stays the value (its
-// ai: handlers, persist and restoreSaved, the checks), not drawn (ui.css); the row after it, a page's inline script's
-// ai: (drawn before the first paint) or made here, holds a button an option the select shows: a hidden option (an "auto"
-// ai: named after what it runs) lights the shown one of its text, an option data-none is never lit (Phase lock's lone
-// ai: "Not supported"), a disabled option or select greys its chip. An unlit chip clicked sets the select and fires its
-// ai: input and change, as a pick from its menu. Drawn again at every change of the value (an own-property setter over
-// ai: value and selectedIndex, as slider's), of the options, their text or the disabled state.
-export function chips(sel) {
-  let box = sel.nextElementSibling;
-  if (!box || !box.classList.contains("chips")) { box = document.createElement("div"); box.className = "chips"; sel.after(box); }
-  box.setAttribute("role", "radiogroup");
-  const title = sel.closest("label")?.firstChild?.textContent.trim();
-  if (title) box.setAttribute("aria-label", title);
-  const draw = () => {
-    const cur = sel.selectedOptions[0], shown = [...sel.options].filter((o) => !o.hidden);
-    const lit = cur && cur.hidden ? shown.find((o) => o.text === cur.text) : cur;
-    while (box.children.length > shown.length) box.lastElementChild.remove();
-    while (box.children.length < shown.length) box.append(document.createElement("button"));
-    shown.forEach((o, i) => {
-      const b = box.children[i], on = o === lit && !("none" in o.dataset);
-      b.type = "button";
-      b.className = on ? "chip on" : "chip";
-      b.setAttribute("role", "radio");
-      b.setAttribute("aria-checked", String(on));
-      if (b.textContent !== o.text) b.textContent = o.text;
-      b.disabled = sel.disabled || o.disabled;
-      b.dataset.value = o.value;
-    });
-  };
-  box.addEventListener("click", (e) => {
-    const b = e.target.closest(".chip");
-    if (!b || !box.contains(b) || b.disabled || b.classList.contains("on")) return;
-    sel.value = b.dataset.value;
-    sel.dispatchEvent(new Event("input", { bubbles: true }));
-    sel.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-  for (const k of ["value", "selectedIndex"]) {
-    const d = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, k);
-    Object.defineProperty(sel, k, { configurable: true, get() { return d.get.call(this); }, set(v) { d.set.call(this, v); draw(); } });
-  }
-  new MutationObserver(draw).observe(sel, { childList: true, subtree: true, attributes: true, characterData: true });
-  sel.addEventListener("change", draw);
-  draw();
 }
 
 // ai: registerApp(onFail): the installable app's worker (lizard-web/pwa/service-worker.js, a ported scheme), only on a built
@@ -359,4 +202,95 @@ export function registerApp(onFail) {
     reg.addEventListener("updatefound", () => watch(reg.installing));
     document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") reg.update().catch(() => {}); });
   }).catch((e) => console.warn("lizard: the app's worker did not register:", e));
+}
+
+// The landscape column and the fullscreen overlay share one DOM tree. The
+// overlay never moves the camera or changes the sender's canvas dimensions.
+export function toolWindow({ toggle, stop, open }) {
+  const $ = (id) => document.getElementById(id);
+  const root = document.documentElement, classes = document.body.classList;
+  const collapse = $("collapse"), fs = $("fs"), main = document.querySelector("main");
+  const keep = (key, value) => { try { localStorage.setItem("tools:" + key, value); } catch {} };
+  const full = () => classes.contains("full");
+  const describe = () => {
+    const shut = full() ? !classes.contains("over") : classes.contains("collapsed");
+    collapse.title = shut ? "Show sidebar" : "Hide sidebar";
+    collapse.setAttribute("aria-label", collapse.title);
+    collapse.setAttribute("aria-expanded", String(!shut));
+    fs.setAttribute("aria-label", full() ? "Leave full screen" : "Fullscreen");
+  };
+  function collapsed(shut) {
+    classes.toggle("collapsed", shut);
+    keep("collapsed", shut ? "1" : "0");
+    describe();
+  }
+  collapse.onclick = () => {
+    if (!full()) return collapsed(!classes.contains("collapsed"));
+    classes.remove("strip");
+    classes.toggle("over");
+    describe();
+  };
+  describe();
+
+  const edge = document.createElement("div");
+  edge.className = "side-edge";
+  edge.setAttribute("role", "separator");
+  edge.setAttribute("aria-orientation", "vertical");
+  edge.setAttribute("aria-label", "Sidebar width");
+  document.body.append(edge);
+  let lit = 0;
+  const light = (on) => { edge.classList.toggle("lit", on); classes.toggle("edge-lit", on); };
+  edge.onpointerenter = () => { lit = setTimeout(() => light(true), 300); };
+  edge.onpointerleave = () => { clearTimeout(lit); light(false); };
+  edge.onpointerdown = (e) => {
+    e.preventDefault();
+    edge.setPointerCapture(e.pointerId);
+    classes.add("resizing");
+    edge.onpointermove = (m) => {
+      const shut = m.clientX < LizardControls.floor / 2;
+      if (shut !== classes.contains("collapsed")) collapsed(shut);
+      if (!shut) LizardControls.width = m.clientX;
+    };
+    edge.onlostpointercapture = () => {
+      edge.onpointermove = null;
+      classes.remove("resizing");
+      keep("side", String(LizardControls.width));
+    };
+  };
+
+  const native = () => document.fullscreenElement ?? document.webkitFullscreenElement;
+  function setFull(on) {
+    classes.remove("over", "strip");
+    classes.toggle("full", on);
+    describe();
+    // Some mobile browsers only support the in-page fullscreen layout.
+    const target = on ? root : document;
+    const ask = on ? root.requestFullscreen ?? root.webkitRequestFullscreen : document.exitFullscreen ?? document.webkitExitFullscreen;
+    if (on || native()) try { ask?.call(target)?.catch(() => {}); } catch {}
+  }
+  fs.onclick = () => setFull(!full());
+  for (const event of ["fullscreenchange", "webkitfullscreenchange"]) {
+    document.addEventListener(event, () => { if (!native() && full()) setFull(false); });
+  }
+  main.addEventListener("pointermove", (e) => {
+    if (full() && !classes.contains("over") && e.pointerType !== "touch") classes.toggle("strip", e.clientX < 24);
+  });
+  main.addEventListener("click", (e) => {
+    if (!full() || e.target.closest("button, a, dialog")) return;
+    if (classes.contains("over") || classes.contains("strip")) classes.remove("over", "strip");
+    else if (e.clientX < 72) classes.add("strip");
+    else if (!native()) setFull(false);
+    describe();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.repeat || e.defaultPrevented || document.querySelector("dialog[open]")) return;
+    if (e.key === "Escape" && full()) { setFull(false); return; }
+    if (e.target.isContentEditable || e.target.matches?.("select,textarea,input:not([type=range])")) return;
+    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (open && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && key === "o") { e.preventDefault(); open(); return; }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (key === " " || key === "k" || key === "MediaPlayPause") { e.preventDefault(); toggle(); }
+    else if (key === "f" || key === "F11") { e.preventDefault(); setFull(!full()); }
+    else if (key === "MediaStop") { e.preventDefault(); stop(); }
+  });
 }

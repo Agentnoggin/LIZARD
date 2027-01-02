@@ -136,7 +136,7 @@ XferProgress XferRx::progress() {
 void XferRx::clear() {
   std::lock_guard<std::mutex> lk(prod_);
   judge_->clear();
-  ask(1, nullptr);
+  waitFor(request(1, nullptr));
 }
 
 void XferRx::forget(const std::string& root) {
@@ -144,30 +144,45 @@ void XferRx::forget(const std::string& root) {
   judge_->clear();
   std::array<uint8_t, XFER_BLOCK> b{};
   memcpy(b.data(), root.data(), std::min(root.size(), b.size() - 1));
-  ask(2, b.data());
+  waitFor(request(2, b.data()));
 }
 
 void XferRx::releaseDone() {
   std::lock_guard<std::mutex> lk(prod_);
   judge_->clear();
-  ask(4, nullptr);
+  waitFor(request(4, nullptr));
 }
 
 void XferRx::allow(uint64_t limit, double room) {
   std::lock_guard<std::mutex> lk(prod_);
+  waitFor(queueBounds(limit, room));
+}
+
+void XferRx::allowAsync(uint64_t limit, double room) {
+  std::lock_guard<std::mutex> lk(prod_);
+  queueBounds(limit, room);
+}
+
+uint64_t XferRx::queueBounds(uint64_t limit, double room) {
   std::array<uint8_t, XFER_BLOCK> b{};
   memcpy(b.data(), &limit, 8);
   memcpy(b.data() + 8, &room, 8);
-  ask(3, b.data());
+  return request(3, b.data());
 }
 
-// ai: a clear, a forget or an allow queued behind what was queued before it, and waited for
-void XferRx::ask(uint8_t kind, const uint8_t* b) {
-  std::unique_lock<std::mutex> lk(mu_);
+// Every request has a ticket, including asynchronous updates. A later
+// synchronous request must wait for its own ticket.
+uint64_t XferRx::request(uint8_t kind, const uint8_t* b) {
+  std::lock_guard<std::mutex> lk(mu_);
   queue_.push_back(Item{kind, {}});
   if (b) memcpy(queue_.back().b.data(), b, XFER_BLOCK);
   const uint64_t ticket = ++clearsAsked_;
   cv_.notify_one();
+  return ticket;
+}
+
+void XferRx::waitFor(uint64_t ticket) {
+  std::unique_lock<std::mutex> lk(mu_);
   idle_.wait(lk, [&] { return clearsDone_ >= ticket || stop_; });
 }
 

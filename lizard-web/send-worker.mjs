@@ -200,7 +200,7 @@ const gapOf = (p) => gapModules * (p.cell || 0);
 // ai: buffer (use); the label #tx shows
 async function codecOf(s) {
   await initOb();
-  return new Lizard(s.n, s.subch, 1, { span: s.span, bitmap: s.bitmap });
+  return new Lizard(s.n, s.subch, 1, s);
 }
 const use = (c) => { fc = c; buf = new Uint8Array(c.blocks * BLOCK); fc.setClock(...clock); };
 const labelOf = (s) => `lizard ${s.n} ${s.subch}sub${s.span ? " span" + s.span : ""}`;
@@ -245,7 +245,7 @@ async function handle(m) {
     if (xs && m.seed != null && xs.info().seed !== m.seed) xs.reseed(m.seed);
     codes = m.codes ?? 1; gapModules = m.gap;
     if (m.every) refresh.setEvery(m.every);
-    refresh.setFormat(m.spec.subch, fc.blocks);
+    refresh.setFormat(m.spec.subch, fc.blocks, false, m.spec.counts);
     layout = null; before = false;
     postMessage({ type: "ready", gen: m.gen, label: labelOf(m.spec), usefulBytes: fc.blockBytes - ID_BYTES, blocksPerFrame: fc.blocks, xfer: xs?.info() });
   } else if (m.type === "fountain") {
@@ -261,7 +261,7 @@ async function handle(m) {
     const next = await codecOf(m.spec);
     if (next.blockBytes !== fc.blockBytes) { next.free(); postMessage({ type: "respec", gen: m.gen, ok: false }); return; }
     fc.free(); use(next); codes = m.codes ?? codes; gapModules = m.gap;
-    refresh.setFormat(m.spec.subch, fc.blocks);
+    refresh.setFormat(m.spec.subch, fc.blocks, false, m.spec.counts);
     layout = null; before = false;
     postMessage({ type: "respec", gen: m.gen, ok: true, label: labelOf(m.spec), blocksPerFrame: fc.blocks });
   } else if (m.type === "colours") {

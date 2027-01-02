@@ -2,8 +2,6 @@
 <!-- ai: the page's own icon, so the browser asks no server for /favicon.ico (a 404 and a console error on a static host) -->
 <link rel="icon" href="icon.svg" type="image/svg+xml"><link rel="preload" href="../liblizard/vendor/fonts/inter/InterVariable.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="ui.css">
 <style>
-  body{padding:0 16px 16px}
-  .bar{margin-bottom:12px}
   /* What is looked at is #shot, the canvas whose pixels go to the decoder, not the camera element (recv.mjs, blit).
      The video stays underneath at full size, occluded but composited: requestVideoFrameCallback fires on
      presentation, and display: none, visibility: hidden or a 1 px box stop the frame loop on some engine.
@@ -21,39 +19,17 @@
   /* ai: over the canvas: "Camera off" with its icon, or what went wrong, the red triangle over its words (2026-11-06, the
      apps' PreviewBox: an error is the preview's to say, never the column's; recv.mjs showState) */
   #idle{position:absolute;inset:0;z-index:1;display:flex;flex-direction:column;gap:8px;align-items:center;justify-content:center;margin:0;padding:0 24px;text-align:center;background:var(--soft)}
-  /* ai: what went wrong, a popup (2026-11-07, the apps' NoteDialog and send.html's; over the box with the rail's red
-     triangle before): the title, the body muted, OK */
-  #errTitle{margin:0 0 8px;font-size:17px;font-weight:500}#errBody{color:var(--muted);overflow-wrap:anywhere}
   /* ai: over the camera until a decoder answers its first frame (recv.mjs showState): opaque, so the camera is not shown
      while nothing reads it; the video keeps playing beneath (the frame loop needs it composited) */
   #loading{position:absolute;inset:0;z-index:2;display:flex;flex-direction:column;gap:.75rem;align-items:center;justify-content:center;margin:0;background:var(--soft);color:var(--muted)}
   #loading .spin{width:28px;height:28px;border:3px solid var(--line);border-top-color:var(--fg);border-radius:50%;animation:spin .8s linear infinite}
   @keyframes spin{to{transform:rotate(360deg)}}
   @media (prefers-reduced-motion:reduce){#loading .spin{animation:none}}
-  #side{max-width:40rem;margin:0 auto;padding-top:12px}
-  /* ai: The transfer in the apps' order and gaps (2026-11-06, lizard-ui Receive.kt TransferPanel): 12 px under the bar
-     Start or Stop, the column's one button (the received file's actions are the camera's area's, #done); then 12 px
-     under it the transfer's block where it shows (#dt: the name, the meter, the figures; its line over it), 4 px apart
-     the hint, 16 px before the folds. Under a mouse the
-     button its label's width (no button stretches to fit on a PC); under a finger it fills the column (the phone's). */
-  #top{display:flex;flex-direction:column;align-items:flex-start;gap:8px;margin:0}
-  #top button,#top .btn{white-space:nowrap}
-  @media (pointer:coarse){#top{align-items:stretch}}
   /* ai: The received file (2026-11-06), in the camera's place once it is in and the camera has stopped, in the sender's
      upload geometry (send.html #pick, ui.css .tiles, .sel, .itile): Open (the solid one), Save and Share as tiles in one
      row, then a card: "Received" and how it went, and the file. A column at most 36rem wide centred in the area,
      not growing with the window; on a phone at the top, the tiles across the width. */
-  #done{display:flex;flex-direction:column;gap:16px;width:100%;margin:0 auto}
-  body.got #view{display:none}
-  /* ai: The File camera's choice (2026-11-09, the apps' ReceiveUpload): send.html's upload (#pick, ui.css .tiles, .sel,
-     .itile) in the camera's place while File is the camera and idle, in the received file's geometry: File and Folder,
-     then the card, "N items" and their size, Clear, the items (only they scroll); a phone's at the top, Start under it */
-  #pick{display:flex;flex-direction:column;gap:16px;width:100%;margin:0 auto}
-  body.picking #view{display:none}
-  #sel{display:flex;flex-direction:column;min-height:0}
-  #pickList{min-height:0;overflow-y:auto}
-  #pickList:empty{min-height:104px}
-  #selSum .tot{font-weight:400;color:var(--muted)}
+  body.got #view,body.picking #view{display:none}
   .tile.primary svg.i{color:var(--bg)}
   /* ai: the card's title counts what came, "Received 1 file" (the page keeps a bundle as its one tar; the size is the
      tile's); how it went is the column's block with Show statistics on (2026-11-07, the apps' ReceivedPanel) */
@@ -64,56 +40,27 @@
   /* ai: Within a run (Start until it stops) the block and the hint once shown keep their room, drawn clear when they fall
      silent (recv.mjs held; the apps' Receive.kt, 2026-11-02): nothing under them moves as they come and go */
   .ghost{color:transparent !important}
-  /* ai: Show statistics (Developer Tools, recv:stats; the apps'): off, the lab line and readouts not drawn (still
-     written: the checks read them) */
-  body:not(.stats) #logs .lab,body:not(.stats) #logs pre.readout{display:none}
-  .settings{margin-top:16px}
-  .rail .alert{color:var(--bad)}
-  /* ai: one menu a row: an option's text is its menu's label, and two to a row cut it off */
-  details.dev .grid{grid-template-columns:1fr}
-  details.dev select{width:100%}
-  /* ai: Landscape and desktop (2026-10-02): the sender's layout, a 20rem column on the left (the bar, then the state, the
-     actions and Settings, scrolling on its own under the bar), a hairline on its right, and the camera on the right, as
-     big as the rest of the screen allows and centred there. dvh where the browser has it, so a phone's collapsing address
-     bar does not push the square off the bottom. */
+  #loading,#idle{font-size:14px;line-height:17px;gap:8px}
+  main{min-width:0;min-height:0;padding:8px 16px 0}
   @media (orientation:landscape){
-    body{display:grid;grid-template-columns:var(--side) minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);height:100vh;height:100dvh;overflow:hidden;padding:0}
-    .bar{grid-column:1;grid-row:1;margin:0;padding:0 12px;border-right:1px solid var(--line)}
-    /* ai: the PC's column (lizard-ui Column.kt ToolLandscape): the bar's hairline inside the column's padding, the
-       rail's across it */
-    .bar{border-bottom:0;position:relative;min-height:57px;padding-bottom:1px}
-    .bar::after{content:"";position:absolute;left:12px;right:12px;bottom:0;height:1px;background:var(--line)}
-    body.collapsed .bar::after{left:0;right:0}
-    #side{grid-column:1;grid-row:2;overflow-y:auto;min-height:0;max-width:none;margin:0;padding:12px 12px 16px;border-right:1px solid var(--line)}
-    #done{grid-column:2;grid-row:1 / span 2;align-self:center;justify-self:center;width:min(36rem,calc(100% - 32px));padding:16px}
-    #pick{grid-column:2;grid-row:1 / span 2;align-self:center;justify-self:center;width:min(36rem,calc(100% - 32px));padding:16px;max-height:100%;min-height:0}
-    #view{grid-column:2;grid-row:1 / span 2;align-self:center;justify-self:center;margin:16px;
-      width:min(calc((100vh - 32px) * var(--ratio,1)),calc(100vw - var(--side) - 32px));width:min(calc((100dvh - 32px) * var(--ratio,1)),calc(100vw - var(--side) - 32px))}
-    body.collapsed #side{display:none}
-    /* ai: the collapsed rail (ui.css .rail; recv.mjs showState fills it) in the column's place, the hairline on its right */
-    body.collapsed #rail{grid-column:1;grid-row:2;border-right:1px solid var(--line)}
+    main{display:grid;place-items:center;padding:16px 16px 16px 19px}
+    #view{width:min(100%,calc((100dvh - 32px) * var(--ratio,1)))}
   }
-  /* ai: under a mouse (or no pointer) the 40 px button in a 48 px target, as the PC's (lizard-ui LocalTarget) */
-  @media (orientation:landscape) and (pointer:fine),(orientation:landscape) and (pointer:none){#top>button,#top>.btn{margin:4px 0}}
+  body.full main{display:grid;place-items:center;padding:0}
+  body.full #view{width:min(100%,calc(100dvh * var(--ratio,1)))}
 </style>
+<body class="tool receiver">
+<div id="stage">
+<div id="col">
 <header class="bar"><a class="btn icon back" href="index.html" title="Home"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg><span class="sr-only">Home</span></a><h1>Receive</h1><span class="grow"></span><a id="swap" class="btn text" href="send.html" title="Switch to the sender page"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3 4 7l4 4M4 7h16M16 21l4-4-4-4M20 17H4"/></svg>Sender</a><button id="collapse" class="btn icon collapse" type="button" title="Hide sidebar" aria-expanded="true"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 17l-5-5 5-5M18 17l-5-5 5-5"/></svg><span class="sr-only">Sidebar</span></button></header>
-<div id="view"><video id="v" playsinline muted></video><canvas id="shot" width="0" height="0"></canvas><p id="idle" class="hint"><svg class="i off" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 1l22 22M21 21H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h3m3-3h6l2 3h4a2 2 0 0 1 2 2v9.34m-7.72-2.06a4 4 0 1 1-5.56-5.56"/></svg><span id="idleText">Camera off</span></p><input id="media" type="file" accept="image/*,video/*" multiple class="sr-only" tabindex="-1" aria-label="Choose files"><input id="mediaDir" type="file" webkitdirectory class="sr-only" tabindex="-1" aria-label="Choose a folder"><div id="loading" class="hint" aria-hidden="true" hidden><span class="spin"></span><span>Getting ready</span></div></div>
-<!-- ai: the received file's actions and its card (recv.mjs showState): the ids the page's handlers take -->
-<div id="done" hidden><div class="tiles"><button id="open" class="tile primary" type="button"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3"/></svg>Open</button><a id="save" class="btn tile" download><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>Save</a><button id="share" class="tile" type="button" hidden><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.59 13.51l6.83 3.98M15.41 6.51l-6.82 3.98"/></svg>Share</button></div><div class="sel"><div class="head"><span id="doneTitle">Received<span id="doneCount"></span></span></div><ul class="items"><li class="itile"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg><span id="doneName" class="t fname"><span class="stem"></span><span></span></span><span id="doneSize" class="s"></span></li></ul></div></div>
-<!-- ai: the File camera's choice (recv.mjs showState, renderPick; 2026-11-09, the apps' ReceiveUpload): send.html's #pick in the camera's place while File is the camera and idle -->
-<div id="pick" hidden><div class="tiles"><button id="addFiles" class="tile" type="button"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>File</button><button id="addFolder" class="tile" type="button"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>Folder</button></div><div id="sel" class="sel"><div class="head"><span id="selSum"></span><button id="clearPick" class="text" type="button">Clear</button></div><ul id="pickList" class="items"></ul></div></div>
 <div id="rail" class="rail"><button id="railCam" class="btn icon" type="button" title="Start"><svg class="i pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg><svg class="i play" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3l14 9-14 9z"/></svg></button><span id="railRate" class="rate" aria-live="off"></span><span id="railPct" class="rate" aria-live="off" hidden></span><span id="railDone" class="done" role="img" aria-label="Received" hidden><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14M22 4 12 14.01l-3-3"/></svg></span><a id="railHome" class="btn icon home" href="index.html" title="Home"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg><span class="sr-only">Home</span></a></div>
+<div id="pane">
 <div id="side">
-  <!-- ai: Start or Stop, the column's one button (2026-11-06; the received file's Open, Save and Share are #done's) -->
-  <div id="top"><button id="go" class="primary">Start</button></div>
+  <div id="top" class="actions"><button id="go" class="primary"><svg class="i play" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3l14 9-14 9z"/></svg><svg class="i pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg><span class="sr-only">Start</span></button><button id="fs" class="text" type="button" aria-label="Fullscreen"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path class="maximize" d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/><path class="minimize" d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/></svg><span class="sr-only">Fullscreen</span></button></div>
   <div id="dt" class="dt" role="status" aria-live="polite" hidden></div>
   <div id="why" class="why"></div>
-  <!-- ai: the browser's limit, before the first camera start on this browser (recv.mjs go, 2026-10-09): a browser's
-       camera and timing hold it far under the Android app, and with no control of the camera's timing it reads a
-       sender painting at most half the camera's rate, where no capture straddles two pictures -->
-  <dialog id="errDlg" class="dialog" aria-labelledby="errTitle"><p id="errTitle"></p><p id="errBody"></p><div class="row end"><button id="errOk" type="button">OK</button></div></dialog>
-  <dialog id="first" class="dialog"><p>Browsers have severely limited performance and lack support for many critical features. Use the Android app for higher speed and stability. In a browser, set the sender to at most half the camera's frame rate.</p><div class="row end"><button id="firstCancel" type="button">Cancel</button><button id="firstStart" class="primary" type="button">Start</button></div></dialog>
-  <section class="settings">
+</div>
+  <section class="settings" id="settings">
     <!-- ai: the settings in folds by topic (2026-11-12; one Settings fold, #dev, before): Camera (#foldCamera: the
          camera, its resolution, the phase lock, the frame rate, the zoom where the track has one), Performance (#foldPerf; #foldDecoder, titled Decoder, until 2026-11-13),
          then Developer Tools (#logs) the lab line and the readouts. Each fold's open state and every menu in it kept as
@@ -124,11 +71,13 @@
       <!-- ai: no Auto entries (2026-10-05): the cameras, the rates 30 and 60; with none chosen the page's default runs,
            held by a hidden option named after what it runs (recv.mjs showCamera). The camera's field always shown, "Camera"
            until one has opened and the browser names them (2026-11-06, as the apps'). -->
-      <label id="camRow">Camera <select id="cam"><option value="auto" selected hidden disabled>Camera</option></select></label>
-      <label id="resRow">Resolution <select id="res" data-chips><option value="1280x720">1280 x 720</option><option value="1920x1080" selected>1920 x 1080</option><option value="2560x1440">2560 x 1440</option><option value="3840x2160">3840 x 2160</option></select></label>
+      <label id="camRow">Camera <select id="cam" data-chips><option value="auto" selected>Camera</option><option value="file">File</option></select></label>
+      <div class="blocks" id="resRow"><span class="row"><span>Resolution</span><span id="resOut"></span></span><select id="res" hidden><option value="1280x720">1280 x 720</option><option value="1920x1080" selected>1920 x 1080</option><option value="2560x1440">2560 x 1440</option><option value="3840x2160">3840 x 2160</option></select><input id="resolution" aria-label="Resolution" type="range" min="0" max="3" value="1" data-view></div>
+      <label class="greyed">Format <select id="format" data-chips data-view disabled><option>Browser default</option></select></label>
       <!-- ai: the apps' Phase lock (2026-11-08): a browser cannot delay a capture, so greyed, never kept -->
-      <label id="lockRow">Phase lock <select id="lock" disabled data-chips><option selected data-none>Not supported</option></select></label>
+      <label id="lockRow" class="greyed">Phase lock <select id="lock" disabled data-chips><option selected data-none>Not supported</option></select></label>
       <label id="fpsRow">Frame rate <select id="fps" data-chips><option value="auto" selected hidden disabled>60</option><option value="60">60</option><option value="30">30</option></select></label>
+      <label>Crop <select id="crop" data-chips><option value="1:1">1:1</option><option value="2:1" disabled title="Two-code decoding is available in the desktop app">2:1</option></select></label>
       <!-- ai: the camera's own zoom, where the browser exposes it (2026-11-06; the apps' Zoom: the value a ratio of its least) -->
       <div id="zoomRow" class="blocks" hidden><span class="row"><span>Zoom</span><span id="zoomOut"></span></span><input id="zoom" type="range" aria-label="Zoom"></div>
     </div>
@@ -138,39 +87,40 @@
       <!-- ai: the apps' GPU acceleration: On, the GPU decoder over WebGPU once its trial passes (the C until then, and
            where it fails); Off, the C alone; greyed Off where the browser has no WebGPU -->
       <label id="decRow">GPU acceleration <select id="dec" data-chips><option value="gpu" selected>On</option><option value="cpu">Off</option></select></label>
+      <label>Smart decoding <select id="smart" data-chips><option value="1">On</option><option value="0">Off</option></select></label>
+      <div id="batchRow" class="blocks"><span class="row"><span>Batch size</span><span id="batchOut"></span></span><input id="batch" type="range" min="1" max="32" value="32" aria-label="Batch size"></div>
+      <div class="blocks"><span class="row"><span>Largest file</span><span id="limitOut"></span></span>
+        <select id="fileGb" hidden><option value="1">1 GB</option><option value="2">2 GB</option><option value="5">5 GB</option><option value="10">10 GB</option><option value="20">20 GB</option><option value="50" selected>50 GB</option><option value="100">100 GB</option><option value="200">200 GB</option><option value="500">500 GB</option><option value="1000">1 TB</option><option value="0">No limit</option></select>
+        <input id="limit" type="range" min="0" step="1" data-view aria-label="Largest file">
+      </div>
     </div>
   </details>
   <!-- ai: Developer Tools ("Advanced" until 2026-10-03): the lab line and the readouts (no replay recording since
        2026-10-09: the Android app's Save replays records) -->
   <details class="dev" id="logs"><summary>Developer Tools</summary>
-    <div class="grid"><label>Show statistics <select id="stats" data-chips><option value="1">On</option><option value="0" selected>Off</option></select></label></div>
+    <div class="grid">
+      <label>Show statistics <select id="stats" data-chips><option value="1">On</option><option value="0" selected>Off</option></select></label>
+      <label class="greyed">Save replays <select id="replays" data-chips data-view disabled><option data-none>Not supported</option></select></label>
+    </div>
     <p id="lab" class="lab"></p>
     <pre id="cfg" class="readout">light: no format word read yet</pre><pre id="out" class="readout"></pre><pre id="file" class="readout"></pre>
   </details>
+  <a class="home-row" href="index.html">Back<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg></a>
   </section>
-  <script>
-  // ai: Saved state before the first paint (2026-10-02): the folds open and the kept
-  // ai: menus set as ui.mjs remember and persist set them, with the same keys, before the module runs and the page is
-  // ai: drawn (the chevrons turned on load otherwise). A camera kept by id waits for its option (recv.mjs restoreSaved).
-  (() => { try {
-    const ls = localStorage, $ = (id) => document.getElementById(id);
-    for (const d of document.querySelectorAll(".settings>details")) { const v = ls.getItem("recv:" + d.id); if (v !== null) d.open = v === "1"; }
-    if (ls.getItem("recv:collapsed") === "1") document.body.classList.add("collapsed"); { const w = +ls.getItem("recv:side"); if (w > 0) document.documentElement.style.setProperty("--side", Math.max(180, Math.min(w, innerWidth * 0.6)) + "px"); }
-    for (const el of document.querySelectorAll(".settings select")) { const v = ls.getItem("recv:" + el.id); if (v !== null && [...el.options].some((o) => o.value === v)) el.value = v; }
-    document.body.classList.toggle("stats", $("stats").value === "1");
-    // ai: the chips drawn before the first paint, as ui.mjs chips draws them (it takes these rows over at the module's start)
-    for (const sel of document.querySelectorAll("select[data-chips]")) {
-      const box = document.createElement("div"), cur = sel.selectedOptions[0];
-      box.className = "chips";
-      for (const o of sel.options) {
-        if (o.hidden) continue;
-        const b = document.createElement("button"), on = !!cur && (cur.hidden ? cur.text === o.text : cur === o) && !("none" in o.dataset);
-        b.type = "button"; b.className = on ? "chip on" : "chip"; b.textContent = o.text; b.disabled = sel.disabled || o.disabled;
-        box.append(b);
-      }
-      sel.after(box);
-    }
-  } catch {} })();
-  </script>
 </div>
+</div>
+<main>
+<div id="view"><video id="v" playsinline muted></video><canvas id="shot" width="0" height="0"></canvas><p id="idle" class="hint"><svg class="i off" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 1l22 22M21 21H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h3m3-3h6l2 3h4a2 2 0 0 1 2 2v9.34m-7.72-2.06a4 4 0 1 1-5.56-5.56"/></svg><span id="idleText">Camera off</span></p><input id="media" type="file" accept="image/*,video/*" multiple class="sr-only" tabindex="-1" aria-label="Choose files"><input id="mediaDir" type="file" webkitdirectory class="sr-only" tabindex="-1" aria-label="Choose a folder"><div id="loading" class="hint" aria-hidden="true" hidden><span class="spin"></span><span>Getting ready</span></div></div>
+<!-- ai: the received file's actions and its card (recv.mjs showState): the ids the page's handlers take -->
+<div id="done" hidden><div class="tiles"><button id="open" class="tile primary" type="button"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3"/></svg>Open</button><a id="save" class="btn tile" download><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>Save</a><button id="share" class="tile" type="button" hidden><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.59 13.51l6.83 3.98M15.41 6.51l-6.82 3.98"/></svg>Share</button></div><div class="sel"><div class="head"><span id="doneTitle">Received<span id="doneCount"></span></span></div><ul class="items"><li class="itile"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg><span id="doneName" class="t fname"><span class="stem"></span><span></span></span><span id="doneSize" class="s"></span></li></ul></div></div>
+<!-- ai: the File camera's choice (recv.mjs showState, renderPick; 2026-11-09, the apps' ReceiveUpload): send.html's #pick in the camera's place while File is the camera and idle -->
+<div id="pick" hidden><div class="tiles"><button id="addFiles" class="tile" type="button"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>File</button><button id="addFolder" class="tile" type="button"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>Folder</button></div><div id="sel" class="sel"><div class="head"><span id="selSum"></span><button id="clearPick" class="text" type="button">Clear</button></div><ul id="pickList" class="items"></ul></div></div>
+</main>
+</div>
+  <!-- ai: the browser's limit, before the first camera start on this browser (recv.mjs go, 2026-10-09): a browser's
+       camera and timing hold it far under the Android app, and with no control of the camera's timing it reads a
+       sender painting at most half the camera's rate, where no capture straddles two pictures -->
+  <dialog id="errDlg" class="dialog" aria-labelledby="errTitle"><p id="errTitle"></p><p id="errBody"></p><div class="row end"><button id="errOk" type="button">OK</button></div></dialog>
+  <dialog id="first" class="dialog"><p>Browsers have severely limited performance and lack support for many critical features. Use the Android app for higher speed and stability. In a browser, set the sender to at most half the camera's frame rate.</p><div class="row end"><button id="firstCancel" type="button">Cancel</button><button id="firstStart" class="primary" type="button">Start</button></div></dialog>
+<script src="controls.js"></script>
 <script type="module" src="recv.mjs"></script>

@@ -70,6 +70,7 @@ class CpuPool {
   // ai: the last second's decoded frames that carried nothing new); a second passed with busySkips frames lost.
   void lost(double repeatShare);
   void tick(int busySkips);
+  void smartDecoding(bool on) { std::lock_guard<std::mutex> l(mu_); smart_ = on; }
   int size() const { return size_.load(); }   // ai: workers frames are given to
   int ceiling() const { return ceiling_; }
 

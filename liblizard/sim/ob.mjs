@@ -93,6 +93,18 @@ export const tiersFor = (subch, qpsk = false) => ver(subch)?.[qpsk ? "qtiers" : 
 export const blocksFor = (subch, qpsk = false) => ver(subch)?.[qpsk ? "qblocks" : "blocks"] ?? 0;
 export const blocksMaxFor = (subch) => ver(subch)?.max ?? 0;
 export const countsFor = (subch, qpsk = false) => { const t = tiersFor(subch, qpsk), at = (r) => t.find(([q]) => q === r)?.[1] ?? 0; return TIER_RATES.map(at); };
+// Band.kt uses this same codec entry point. Shares are thousandths. While
+// editing, an individual hint may be out of range and have no layout yet.
+let pShares = 0;
+export function countsForShares(subch, shares) {
+  const m = needM("countsForShares");
+  if (!ver(subch) || shares.length !== TIERS || !shares.every(Number.isInteger)) return null;
+  pShares ||= m._malloc(3 * TIERS * 4);
+  const counts = pShares + TIERS * 4;
+  m.HEAP32.set(shares, pShares >> 2);
+  if (m._liz_tiers_share(versionOf(subch), pShares, counts, counts + TIERS * 4) < 0) return null;
+  return Array.from(m.HEAP32.subarray(counts >> 2, (counts >> 2) + TIERS));
+}
 // ai: a frame's layout from its word's counts (src/fmt.c ob_fmt_layout: the counts whose blocks fill the frame exactly;
 // ai: the six in TIER_RATES' order, or the four QPSK counts [6/7, 3/4, 2/3, 1/2] with no 8-PSK blocks): all six tiers as
 // ai: [rate, blocks, slots], or [] where it is no frame. After init().
@@ -232,7 +244,19 @@ export const REFRESH_MAX = F.DELAY_MAX;
 export const everyOf = (every) => TIER_RATES.map((_, r) => Math.max(1, Math.min(REFRESH_MAX, Math.round(+every?.[r]) || 1)));
 // ai: the delays of a format's `blocks` places from the six (the default senders' layout, qpsk a QPSK sender's), an
 // ai: Int32Array; null where its layout lays other than `blocks` (then nothing is held). After init().
-export function refreshPlaces(subch, blocks, every, qpsk = false) {
+export function refreshPlaces(subch, blocks, every, qpsk = false, counts = null) {
+  // A custom band is already laid out by liz_tiers_share. The default
+  // liz_refresh_places would rebuild the default split, even for equal totals.
+  if (counts) {
+    if (counts.length !== TIERS || counts.reduce((a, b) => a + b, 0) !== blocks) return null;
+    const places = new Int32Array(blocks), delays = everyOf(every);
+    let offset = 0;
+    for (let i = 0; i < TIERS; i++) {
+      places.fill(delays[i], offset, offset + counts[i]);
+      offset += counts[i];
+    }
+    return places;
+  }
   const m = needM("refreshPlaces"), e = m._malloc(4 * TIERS), p = m._malloc(4 * Math.max(1, blocks));
   try {
     m.HEAP32.set(everyOf(every), e >> 2);
@@ -254,9 +278,13 @@ export function refreshHeld(places, total, seq, before) {
 // ai: frame painted seq-th, take(m) giving the m new ids in order (asked only for m > 0): { ids, fresh, m }, fresh[t] 1
 // ai: where block t took a new id; the ids a Float64Array (a bare block id is 48 bits).
 export class Refresh {
-  constructor() { this.every = TIER_RATES.map(() => 1); this.subch = 0; this.blocks = 0; this.qpsk = false; this.places = null; this.prev = null; }
-  setEvery(every) { this.every = everyOf(every); this.places = this.blocks ? refreshPlaces(this.subch, this.blocks, this.every, this.qpsk) : null; }
-  setFormat(subch, blocks, qpsk = false) { this.subch = subch; this.blocks = blocks; this.qpsk = qpsk; this.places = refreshPlaces(subch, blocks, this.every, qpsk); this.prev = null; }
+  constructor() { this.every = TIER_RATES.map(() => 1); this.subch = 0; this.blocks = 0; this.qpsk = false; this.counts = null; this.places = null; this.prev = null; }
+  setEvery(every) { this.every = everyOf(every); this.places = this.blocks ? refreshPlaces(this.subch, this.blocks, this.every, this.qpsk, this.counts) : null; }
+  setFormat(subch, blocks, qpsk = false, counts = null) {
+    this.subch = subch; this.blocks = blocks; this.qpsk = qpsk; this.counts = counts;
+    this.places = refreshPlaces(subch, blocks, this.every, qpsk, counts);
+    this.prev = null;
+  }
   reset() { this.prev = null; }
   next(seq, total, take) {
     const { places, prev } = this, laid = !!places && total % places.length === 0;
@@ -463,7 +491,7 @@ export class Lizard {
   // span is refused).
   // bitmap: how a block's bits lie on its coefficients, src/lizard_phy.h LIZARD_BITMAP (the only map): left out, or that
   // number, which a spec may name; any other is refused. The border is always LIZARD's (ring, marks, band).
-  constructor(n, subch, mode, { span = 0, tiers = null, bitmap } = {}) {
+  constructor(n, subch, mode, { span = 0, tiers = null, counts = null, bitmap } = {}) {
     if (mode !== 1) throw new Error(`lizard: mode ${mode}: 1 (soft LDPC) is the only code`);
     if (tiers) {
       // ai: six tiers a setup (src/lizard_phy.h LIZARD_TIERS), two numbers each (rate, blocks), after n and span
@@ -473,6 +501,7 @@ export class Lizard {
     }
     else this.blockBytes = M._lizard_setup(n, subch, span);
     if (this.blockBytes < 0) throw new Error(`lizard ${n}/${tiers ? JSON.stringify(tiers) : subch}/${mode} rejected`);
+    if (counts) this.setLayout(counts);
     this.bitmap = M._lizard_bitmap_get();
     if (bitmap !== undefined && bitmap !== this.bitmap) throw new Error(`bit map ${bitmap} rejected: the codec's is ${this.bitmap}`);
     this.subch = M._lizard_subch();

@@ -1,128 +1,66 @@
 <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LIZARD sender</title><link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="preload" href="../liblizard/vendor/fonts/inter/InterVariable.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="ui.css">
 <style>
-  /* ai: Layout only; the look is ui.css. <main> is the paint area: send.mjs measures its client box to pick the */
-  /* ai: version (room()), sizes #c (the wasm path's, 2D) or #cg (the GPU encoder's, WebGPU: a canvas holds one kind of */
-  /* ai: context) in it (layout()) and fills it with the surround (paintSurround()). So nothing the */
-  /* ai: controls do may move that box while a symbol is painted: a resize re-picks the version mid-stream. */
-  /* ai: Portrait (a phone sending): the bar and the controls on top, <main> the rest of one screen. svh, so a phone's */
-  /* ai: address bar coming and going moves nothing (vh where there is no svh). The folds hang below */
-  /* ai: that screen, reached by scrolling or the bar's Settings, so opening them never shrinks <main>. */
-  #stage{position:relative;display:flex;flex-direction:column;height:100vh;height:100svh}
-  #col,#pane{display:contents}
-  .bar{padding:0 16px}
-  #side{flex:none;padding:12px 16px 8px;border-bottom:1px solid var(--line)}
-  #side .row>button,#side .row>.btn{flex:1 1 0}
-  /* ai: the sending row's buttons 16 px in from their ends, the PC's (lizard-ui Send.kt Side: pad 16 dp), so Stop,
-     Resume and Fullscreen keep one row in the default column */
-  #stop,#fs{padding:0 16px}
-  /* ai: no button stretches to fit on a PC (2026-11-06): under a mouse, or no pointer, each its label's width, as the
-     receiver's Start; under a finger they share the row */
-  @media (pointer:fine),(pointer:none){#side .row>button,#side .row>.btn{flex:0 0 auto}}
-  /* ai: One line each, so a long name or a figure never grows the controls and shrinks <main> under a painted symbol. */
-  /* ai: An error wraps: nothing is painted then. */
+  #state:empty{display:none}
   #state{margin:.5rem 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  /* ai: what went wrong, a popup (2026-11-07, the apps' NoteDialog; a cover over the code area that morning, which hid
-     File and Folder and could not be closed; a red line in the column before): the title, the body muted, OK */
-  #errTitle{margin:0 0 8px;font-size:17px;font-weight:500}#errBody{color:var(--muted);overflow-wrap:anywhere}
   /* ai: a pick being read (a dropped folder walked): a spinner, no words (2026-11-07; "Reading the files" before) */
   #state .spin{display:inline-block;width:16px;height:16px;border:2px solid var(--line);border-top-color:var(--fg);border-radius:50%;animation:dt-spin .8s linear infinite;vertical-align:middle}
-  #settings{position:absolute;top:100%;left:0;right:0;margin:0;padding:0 16px 1rem}
-  #settings label select{width:100%}
-  details.dev select,details.dev input{width:100%}
+  details.dev input{width:100%}
   main{flex:1 1 0;min-height:0;display:grid;place-items:center;overflow:hidden;background:var(--bg);position:relative}
   /* The surround sits behind the symbol and fills <main>; the symbol's canvas keeps its own painted margin. */
   #bgc{position:absolute;inset:0;width:100%;height:100%;image-rendering:auto}
   #c,#cg{position:relative;z-index:1}
   canvas{image-rendering:pixelated}
-  /* ai: the file upload (send.mjs showChoice, renderPick; 2026-10-26, LocalSend's geometry): over <main> while no send
-     paints, centred by inset and auto margins: the File and Folder tiles, then the selection's card (ui.css .tiles,
-     .sel), the card taking what height is left and its items scrolling down inside it, nothing else scrolling */
-  #pick{position:absolute;inset:0;margin:auto;z-index:2;width:min(36rem,calc(100% - 32px));height:fit-content;
-    max-height:calc(100% - 32px);display:flex;flex-direction:column;gap:16px;padding:16px;background:var(--bg)}
+  main.testing{background:var(--soft)}
+  main #pick{position:absolute;inset:0;margin:auto;z-index:2;height:fit-content}
   #pick>.tiles{flex:none}
-  #sel{display:flex;flex-direction:column;min-height:0}
-  #pickList{min-height:0;overflow-y:auto}
-  /* ai: the card always there (2026-11-07, the apps' Upload): "0 items" over a row's empty room while nothing is chosen */
-  #pickList:empty{min-height:104px}
-  /* ai: what goes, under the card (2026-11-06, the PC sender's ChoiceLine): the name semibold, its stem cut and its
-     ending kept, then ", N files, " for a bundle and the size, regular and muted; centred, one line, 12 px under */
-  #selSum .tot{font-weight:400;color:var(--muted)}
-  /* ai: a file dragged over the page: the whole of <main> takes the drop, and the outline says so */
   main.drop{outline:3px dashed var(--fg);outline-offset:-12px}
   /* ai: Landscape and desktop: a 20rem column beside <main>, the bar fixed at its top and the controls over the folds in */
   /* ai: a pane under it that scrolls on its own (#pane, 2026-10-02, its scrollbar below the top bar, */
   /* ai: as the receiver's), so Developer Tools opens inside it. The figures' reserved line is portrait's alone (it keeps <main> */
   /* ai: still there); here an empty state or figures line takes no room. */
-  @media (orientation:landscape){
-    #stage{display:grid;grid-template-columns:var(--side) minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
-    body.collapsed #pane{display:none}
-    #col{display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--line)}
-    #pane{display:block;flex:1 1 0;min-height:0;overflow-y:auto}
-    .bar{padding:0 12px}
-    #side{padding:12px 12px 0;border-bottom:0}
-    #settings{padding:0 12px 1rem}
-    #settings{position:static}
-    /* ai: the PC's column (lizard-ui Send.kt Side, Column.kt ToolLandscape): the bar's hairline inside the column's
-       padding (the rail's across it), what goes 12 px under the row as elements (#dt, ui.mjs details: its rows the same
-       from Start, so nothing under them moves) or an error; 16 px before the folds. A line the font's own height (the
-       apps' Compose text has no leading over its first line or under its last) */
-    .bar{border-bottom:0;position:relative;min-height:57px;padding-bottom:1px}
-    .bar::after{content:"";position:absolute;left:12px;right:12px;bottom:0;height:1px;background:var(--line)}
-    body.collapsed .bar::after{left:0;right:0}
-    #state{margin:12px 0 0;line-height:normal}
-    #state:empty{display:none}
-    #settings>details:first-of-type{margin-top:16px}
+  @media (orientation:portrait){
+    body:not(.full) main{flex:none;height:min(55svh,324px);margin-top:8px}
+    body.busy:not(.full) main{height:55svh}
   }
-  /* ai: under a mouse (or no pointer) each 40 px button in a 48 px target, as the PC's (lizard-ui LocalTarget) */
-  @media (orientation:landscape) and (pointer:fine),(orientation:landscape) and (pointer:none){#side .row>button{margin:4px 0}}
-  /* ai: Fullscreen shows the code and nothing else; a tap on it or Escape brings the controls back (send.mjs). */
-  body.full #col{display:none}
-  body.full #stage{grid-template-columns:minmax(0,1fr)}
 </style>
+<body class="tool sender">
 <div id="stage">
   <div id="col">
     <header class="bar"><a class="btn icon back" href="index.html" title="Home"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg><span class="sr-only">Home</span></a><h1>Send</h1><span class="grow"></span><a id="swap" class="btn text" href="recv.html" title="Switch to the receiver page"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3 4 7l4 4M4 7h16M16 21l4-4-4-4M20 17H4"/></svg>Receiver</a><button id="collapse" class="btn icon collapse" type="button" title="Hide sidebar" aria-expanded="true"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 17l-5-5 5-5M18 17l-5-5 5-5"/></svg><span class="sr-only">Sidebar</span></button></header>
-    <!-- ai: the collapsed rail (ui.css .rail, send.mjs showRail): Stop or Start, and the code's capacity; at its foot a
-         "?" opening the display tip (2026-10-03, after the S26 broke 2.90 MB/s in 2:1 once the monitor's contrast was at
-         its maximum, STATUS "The oscillation in 2:1"): a popover (ui.css .pop), dismissed by a click elsewhere or Escape -->
     <div id="rail" class="rail"><button id="railSend" class="btn icon off" type="button" title="Start"><svg class="i pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg><svg class="i play" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3l14 9-14 9z"/></svg></button><span id="railRate" class="rate" aria-live="off"></span><button id="railHelp" class="btn icon help" type="button" title="Tip" popovertarget="tipDisplay"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01"/></svg><span class="sr-only">Tip</span></button><a id="railHome" class="btn icon home" href="index.html" title="Home"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg><span class="sr-only">Home</span></a></div>
     <div id="tipDisplay" class="pop" popover>To maximize efficiency, increase the contrast and brightness of your display. Turn off power saving: it can make pictures drop.</div>
     <!-- ai: the same tip before the first send on this browser (send.mjs go, 2026-10-04); the browser's limit is the
          receiver's notice alone since 2026-10-22 -->
     <div id="pane">
     <div id="side">
-      <div class="row"><button id="go" class="primary" disabled>Start</button><button id="stop" hidden>Pause</button><button id="fs">Fullscreen</button></div>
+      <div id="top" class="actions"><button id="go" class="primary" disabled><svg class="i play" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3l14 9-14 9z"/></svg><span class="sr-only">Start</span></button><button id="stop" hidden><svg class="i pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg><span class="sr-only">Pause</span></button><button id="fs" class="text" type="button" aria-label="Fullscreen"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path class="maximize" d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/><path class="minimize" d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/></svg><span class="sr-only">Fullscreen</span></button></div>
       <p id="state" class="status" role="status"></p>
       <div id="dt" class="dt" role="status" hidden></div>
     </div>
     <section id="settings" class="settings">
-      <!-- ai: the settings in folds by topic (2026-11-12; one Settings fold, #dev, before): Refresh (#foldRefresh: the blocks
-           a frame, the display rate, each code rate's refresh; first, and the blocks in it, since 2026-11-28, as the apps'
-           Band), Layout (#foldCode, titled Code until 2026-11-28: the ring, the codes, then the code's size, the gap between
-           two codes, the margin: #foldLayout's until 2026-11-13; the blocks its first row until 2026-11-28), Performance (#foldPerf: the
-           encoder), then Developer Tools (#logs: what is sent, 2026-10-03: the test stream is for developers and
-           testers; the readout). Each fold's open state and every control in it kept as send:<id> (ui.mjs remember, persist); each
-           fold holds a control that is never hidden. No group headings inside a fold. Options and labels bare. -->
-    <details id="foldRefresh" class="dev"><summary>Refresh</summary>
+    <details id="foldControl" class="dev"><summary>Control</summary>
       <div class="grid">
-        <!-- ai: the format's size, a slider of versions 4 to 64 (16 sub-channels a step; its first step auto, the largest
-             that fit the room, until 2026-11-07); #subch the value the page reads (the sub-channels), the slider a
-             view over it (send.mjs); titled Bandwidth, its value the subchannels and the bytes a frame under the
-             default layout (#blocksOut; the page has no Band, so the bytes stay here) -->
+        <label id="sourceRow">Source <select id="source" data-chips data-view><option value="files">Files</option><option value="stream" disabled title="Stream playback is available in the desktop app">Stream</option></select></label>
+        <label class="greyed">Export <select id="export" data-chips data-view disabled><option data-none>Not supported</option></select></label>
+      </div>
+    </details>
+    <details id="foldRefresh" class="dev"><summary>Band</summary>
+      <div class="grid">
         <div class="blocks"><span class="row"><span id="blocksTitle">Bandwidth</span><span id="blocksOut"></span></span><input id="blocks" type="range" min="1" max="96" step="1" value="30" data-view aria-label="Bandwidth"><input id="subch" type="hidden" value="480"></div>
-        <!-- ai: the display rate, 1 to 60, which the word states -->
-        <div class="blocks"><span class="row"><span>FPS</span><span id="fpsOut">60</span></span><input id="fps" type="range" min="1" max="60" step="1" value="60" aria-label="FPS"></div>
-        <!-- ai: Refresh's delays (2026-11-17; the C's rule, core/tx/refresh.h; the native sender's setRefresh): FPS above is the clock, each
-             slider the pictures between new blocks of its code rate, the format's tiers from the inside out, 1 to 60, 1
-             each by default (6/7 and 3/4 on one slider from 2026-11-17 to 11-22, while their tails carried the pilots); a
-             held rate's blocks repeat the frame before's (send.mjs refreshOf, the worker's "refresh") -->
-        <div class="blocks"><span class="row"><span>8-PSK 4/5</span><span id="refresh845Out">1</span></span><input id="refresh845" type="range" min="1" max="30" step="1" value="1" aria-label="8-PSK 4/5"></div>
-        <div class="blocks"><span class="row"><span>8-PSK 2/3</span><span id="refresh823Out">1</span></span><input id="refresh823" type="range" min="1" max="30" step="1" value="1" aria-label="8-PSK 2/3"></div>
-        <div class="blocks"><span class="row"><span>6/7</span><span id="refresh67Out">1</span></span><input id="refresh67" type="range" min="1" max="30" step="1" value="1" aria-label="6/7"></div>
-        <div class="blocks"><span class="row"><span>3/4</span><span id="refresh34Out">1</span></span><input id="refresh34" type="range" min="1" max="30" step="1" value="1" aria-label="3/4"></div>
-        <div class="blocks"><span class="row"><span>2/3</span><span id="refresh23Out">1</span></span><input id="refresh23" type="range" min="1" max="30" step="1" value="1" aria-label="2/3"></div>
-        <div class="blocks"><span class="row"><span>1/2</span><span id="refresh12Out">1</span></span><input id="refresh12" type="range" min="1" max="30" step="1" value="1" aria-label="1/2"></div>
+        <div id="band">
+          <div class="rate-labels"></div>
+          <div id="counts" class="rates"></div>
+          <div id="shares" class="rates"></div>
+          <div class="row band-total"><output id="blocksTotal"></output><button id="resetShares" type="button" class="text" disabled>Reset</button></div>
+        </div>
+        <div class="blocks"><span class="row"><span>FPS</span><span id="fpsOut"></span></span>
+          <div id="fpsChoices" class="chips" role="group" aria-label="FPS"></div>
+          <input id="fps" type="range" min="1" max="60" step="1" value="60" aria-label="FPS">
+        </div>
+        <div class="blocks"><span class="row"><span>Refresh</span></span>
+          <div><div class="rate-labels"></div><div id="delays" class="rates"></div></div>
+        </div>
       </div>
     </details>
     <details id="foldCode" class="dev"><summary>Layout</summary>
@@ -135,12 +73,12 @@
              2026-10-05, when it went for being wider than the menu -->
         <label>Codes <select id="codes" data-chips><option value="1" selected>1</option><option value="2">2</option></select></label>
         <!-- ai: the code's size, a share of <main>'s room, 25 to 100% (send.mjs sizeOf), so the code can be kept off a monitor's edges -->
-        <div class="blocks"><span class="row"><span>Size</span><span id="sizeOut">100%</span></span><input id="size" type="range" min="25" max="100" step="1" value="100" aria-label="size"></div>
         <!-- ai: the light between two codes' rings, 4 to 68 modules (send.mjs spacingOf), shown with two codes; and between a
              ring and the area's edge, 2 to 34 (marginOf) -->
         <div class="blocks" id="spacingRow"><span class="row"><span>Spacing</span><span id="spacingOut">16 modules</span></span><input id="spacing" type="range" min="4" max="68" step="1" value="16" aria-label="spacing"></div>
         <div class="blocks"><span class="row"><span>Margin</span><span id="marginOut">8 modules</span></span><input id="margin" type="range" min="2" max="34" step="1" value="8" aria-label="margin"></div>
         <!-- ai: Colours (2026-11-16, the apps' lizard-ui Colours): the code's ink and paper as tiles, the picker under them (send.mjs showColours) -->
+        <div class="blocks"><span class="row"><span>Size</span><span id="sizeOut">100%</span></span><input id="size" type="range" min="25" max="100" step="1" value="100" aria-label="size"></div>
         <div class="blocks"><span class="row"><span>Colours</span></span>
           <div class="ctiles"><button id="inkTile" class="ctile" type="button"><span class="n">Primary</span><span class="h" id="inkHex">#000000</span></button><button id="paperTile" class="ctile" type="button"><span class="n">Secondary</span><span class="h" id="paperHex">#FFFFFF</span></button></div>
           <div id="picker" class="picker" hidden><canvas id="wheel" width="440" height="440" aria-label="hue and saturation"></canvas><canvas id="valBar" width="600" height="56" aria-label="brightness"></canvas><div class="hexrow"><input id="pickHex" type="text" spellcheck="false" autocomplete="off" data-view aria-label="colour"><button id="pickDone" type="button">Done</button></div></div>
@@ -153,70 +91,27 @@
         <!-- ai: GPU and CPU alone (2026-10-05): with neither chosen the encoder is auto's (the GPU where it builds and its first
              frame is the C's, else the CPU), held by a hidden option that names the one auto runs (send.mjs showEnc) -->
         <label>GPU acceleration <select id="enc" data-chips><option value="auto" selected hidden disabled>On</option><option value="gpu">On</option><option value="wasm">Off</option></select></label>
+        <label title="Align frames to the browser’s refresh cycle">VSync <select id="vsync" data-chips><option value="1">On</option><option value="0">Off</option></select></label>
+        <label>Scaling <select id="scaling" data-chips><option value="bilinear">Bilinear</option><option value="lanczos" disabled title="Lanczos scaling is available in the desktop app">Lanczos</option><option value="none">None</option></select></label>
       </div>
     </details>
     <details id="logs" class="dev"><summary>Developer Tools</summary>
       <div class="grid">
         <!-- ai: Show statistics, the receiver's setting (recv:stats) shown here too, one switch for both pages -->
         <label>Show statistics <select id="stats" data-shared="recv:stats" data-chips><option value="1">On</option><option value="0" selected>Off</option></select></label>
-        <label>Payload <select id="payload" data-chips><option value="file" selected>File</option><option value="test">Test stream</option></select></label>
+        <label id="testRow">Test stream <select id="payload" data-chips><option value="file" selected>Off</option><option value="test">On</option></select></label>
         <!-- ai: Seed (2026-11-14): a file's schedule drawn from it at each Start, so a send can be repeated; empty, a random one -->
         <label>Seed <input id="seed" inputmode="numeric" placeholder="Random" autocomplete="off" spellcheck="false"></label>
       </div>
       <pre id="tx" class="readout"></pre>
     </details>
+    <a class="home-row" href="index.html">Back<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg></a>
     </section>
-    <script src="../liblizard/build/blocks.js"></script>
-    <script>
-    // ai: Saved state before the first paint (2026-10-02): the modules run after the page is
-    // ai: drawn (send.mjs awaits the codec first), so the folds opened, and the kept values moved, a moment
-    // ai: after the page showed, the chevrons turning as they did. ui.mjs remember and persist's rules, the same keys; the
-    // ai: blocks slider and the labels drawn from the values as send.mjs showBlocks, showFps and showRefresh draw
-    // ai: them, the sliders' fills as ui.mjs slider fills them. The modules run them again later and change nothing. The
-    // ai: size's label from the C's table (build/blocks.js, the blocks a frame by version and the payload, written beside
-    // ai: build/format.mjs: the count send.mjs blocksText reads through sim/ob.mjs blocksFor), in either Show statistics
-    // ai: mode, a first visit's included.
-    (() => { try {
-      const ls = localStorage, $ = (id) => document.getElementById(id);
-      for (const d of document.querySelectorAll("#settings>details")) { const v = ls.getItem("send:" + d.id); if (v !== null) d.open = v === "1"; }
-      if (ls.getItem("send:collapsed") === "1") document.body.classList.add("collapsed"); { const w = +ls.getItem("send:side"); if (w > 0) document.documentElement.style.setProperty("--side", Math.max(180, Math.min(w, innerWidth * 0.6)) + "px"); }
-      for (const el of document.querySelectorAll("#settings select, #settings input")) {
-        if (el.type === "file" || "view" in el.dataset) continue;
-        const v = ls.getItem(el.dataset.shared || "send:" + el.id);
-        if (v !== null && (el.tagName !== "SELECT" || [...el.options].some((o) => o.value === v))) el.value = v;
-      }
-      const v = +$("subch").value / 16;   // ai: a version is 16 sub-channels (sim/ob.mjs STEP); one that is no format send.mjs puts back
-      // ai: the slider's range the C's table's (build/blocks.js), the markup's only a placeholder
-      if (globalThis.LIZARD_BLOCKS) { const T = globalThis.LIZARD_BLOCKS; $("blocks").min = String(T.min); $("blocks").max = String(T.min + T.blocks.length - 1); }
-      $("blocks").value = String(v);
-      // ai: Bandwidth's subchannels and bytes either way; Show statistics on: the ring by its cells; off: the ring by
-      // ai: its border's look (send.mjs showStatsLabels)
-      const stats = $("stats").value === "1", B = globalThis.LIZARD_BLOCKS;
-      if (stats) { const r = $("ring"), rv = r.value; r.innerHTML = [64, 128, 256].map((x) => `<option value="${x}">${x}</option>`).join(""); r.value = rv; }
-      if (B) { const n = B.blocks[v - B.min] ?? 0, kb = `${((n * B.payload) / 1000).toFixed(1)} KB`; $("blocksOut").textContent = `${(16 * v).toLocaleString("en-US")} subchannels, ${kb}`; }
-      $("fpsOut").textContent = `${+$("fps").value}`;
-      for (const k of ["845", "823", "67", "34", "23", "12"]) $(`refresh${k}Out`).textContent = `${Math.max(1, Math.min(60, Math.round(+$(`refresh${k}`).value) || 1))}`;
-      $("sizeOut").textContent = `${+$("size").value}%`;
-      $("spacingOut").textContent = `${+$("spacing").value} modules`;
-      { const one = $("codes").value !== "2"; $("spacingRow").classList.toggle("greyed", one); if (one) { $("spacing").disabled = true; $("spacing").dataset.greyed = "1"; } }
-      $("marginOut").textContent = `${+$("margin").value} modules`;
-      for (const el of document.querySelectorAll("input[type=range]")) { const lo = +el.min || 0, hi = el.max === "" ? 100 : +el.max; el.style.setProperty("--f", String(hi > lo ? Math.max(0, Math.min(1, (+el.value - lo) / (hi - lo))) : 0)); }
-      // ai: the chips drawn before the first paint, as ui.mjs chips draws them (it takes these rows over at the module's start)
-      for (const sel of document.querySelectorAll("select[data-chips]")) {
-        const box = document.createElement("div"), cur = sel.selectedOptions[0];
-        box.className = "chips";
-        for (const o of sel.options) {
-          if (o.hidden) continue;
-          const b = document.createElement("button"), on = !!cur && (cur.hidden ? cur.text === o.text : cur === o) && !("none" in o.dataset);
-          b.type = "button"; b.className = on ? "chip on" : "chip"; b.textContent = o.text; b.disabled = sel.disabled || o.disabled;
-          box.append(b);
-        }
-        sel.after(box);
-      }
-    } catch {} })();
-    </script>
     </div>
   </div>
   <main><canvas id="bgc"></canvas><canvas id="c"></canvas><canvas id="cg" hidden></canvas><div id="pick" class="pick" hidden><div class="tiles"><button id="addFiles" class="tile" type="button"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>File</button><button id="addFolder" class="tile" type="button"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>Folder</button></div><div id="sel" class="sel"><div class="head"><span id="selSum"></span><button id="clearPick" class="text" type="button">Clear</button></div><ul id="pickList" class="items"></ul></div></div><dialog id="errDlg" class="dialog" aria-labelledby="errTitle"><p id="errTitle"></p><p id="errBody"></p><div class="row end"><button id="errOk" type="button">OK</button></div></dialog><input id="file" type="file" multiple class="sr-only" aria-label="Choose files"><input id="folder" type="file" webkitdirectory class="sr-only" aria-label="Choose a folder"></main>
 </div>
+<script src="../liblizard/build/blocks.js"></script>
+<script src="band.js"></script>
+<script src="controls.js"></script>
 <script type="module" src="send.mjs"></script>

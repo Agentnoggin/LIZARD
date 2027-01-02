@@ -100,7 +100,7 @@ async function clip(path) {
 }
 async function until(s, expr, ms, what) {
   for (const t0 = Date.now(); Date.now() - t0 < ms; await sleep(200)) if (await evaluate(s, expr).catch(() => false)) return true;
-  const seen = await evaluate(s, `[document.getElementById("state")?.textContent, document.getElementById("dt")?.textContent].filter(Boolean).join(" | ")`).catch(() => "");
+  const seen = await evaluate(s, `["state","dt","lab","out","errTitle"].map(id => document.getElementById(id)?.textContent).filter(Boolean).join(" | ")`).catch(() => "");
   throw new Error(`waited ${ms / 1000} s for ${what}; the page: ${seen}`);
 }
 const CACHED = `(async () => { const out = {}; for (const k of await caches.keys()) out[k] = (await (await caches.open(k)).keys()).map((r) => new URL(r.url).pathname); return out; })()`;
@@ -147,13 +147,13 @@ check(await evaluate(s, `!!document.getElementById("send") && !!document.getElem
 // ai: a page by its own name, no query: the stored response itself answers, and the host redirected it on install
 await navigate(s, `${BASE}send.html`).catch(() => {});
 check(await evaluate(s, `!!document.getElementById("go")`).catch(() => false), `offline: send.html loads by its own name (stored without the redirect that brought it)`);
-await navigate(s, `${BASE}recv.html?auto&seen`);
+await navigate(s, `${BASE}recv.html?auto&seen&stats=1`);
 const read = await until(s, `document.querySelector("#dt:not([hidden]) .nm")?.textContent === "Test stream" && /, 96 sub-channels$/.test(document.getElementById("lab").textContent)`, 40000, "offline: the test stream read").catch((e) => (console.log(`     ${e.message}`), false));
 check(read, `offline: the receiver reads the test stream off the camera (the codec, the workers, every file from the cache)`);
 // ai: the cache's copy of the page carries its headers (COOP, COEP): the page cross-origin isolated, the threaded
 // ai: module's shared memory there
 check(await evaluate(s, "crossOriginIsolated && typeof SharedArrayBuffer === 'function'"), `offline: the receiver's page cross-origin isolated from the cache (SharedArrayBuffer there)`);
-await navigate(s, `${BASE}send?fps=24&payload=test&auto`);
+await navigate(s, `${BASE}send?fps=24&payload=test&stats=1&auto`);
 const painted = await until(s, `/painted [\\d.]+\\/s/.test(document.getElementById("tx").textContent) && document.querySelector("#dt:not([hidden]) .nm")?.textContent === "Test stream" && !document.querySelector("#dt .spin")`, 30000, "offline: the test stream painted").catch((e) => (console.log(`     ${e.message}`), false));
 check(painted, `offline: the sender paints the test stream, asked for at its clean URL (send?...)`);
 
