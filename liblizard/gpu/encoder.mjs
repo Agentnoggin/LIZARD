@@ -1,10 +1,12 @@
 // ai: The sender's encoder on the GPU (2026-09-29), for PCs with a good GPU, as the sender has lagged at 1,024 sub-channels;
 // ai: bit exact only in the ring; batches of 16, since a sender's latency matters little and a dropped frame does.
 // ai: Frames' blocks in, their symbols' pixels out, on the device, and onto a WebGPU canvas a frame at a time; the page
-// ai: (lizard-web/send.mjs) keeps its timing and paces the encodes, and the worker keeps making the blocks.
+// ai: (lizard-web/send.mjs) keeps its timing and paces the encodes, and the worker reserves the next frames.
 // ai:
 // ai: The kernels, one compute pass an encode of up to `sub` frames, a symbol a workgroup z (frames x codes, the codes
 // ai: of a frame side by side):
+//   schedule: expand frame descriptors to packet IDs, with previous IDs held on-device across batches.
+//   whBlocks (resident file): turn two IDs per workgroup into complete packets in paint's BLOCKS buffer.
 // ai:   paint: a block a workgroup (slang/src/send_paint.slang, 2026-10-07): the CRC-64, its code's systematic codeword
 // ai:     (every code of the format's rate profile, src/lizard_phy.h lizard_tiers_for; the codes' tables in TAB, the native
 // ai:     painter's, core/tx/send_tables.cpp SendConsts through the wasm), the bit map and whitening into SD, each data coefficient's four bits; the test stream's payloads made there from their ids (BLAKE3 of the id,
@@ -31,8 +33,8 @@
 // ai:   const enc = await GpuEncoder.create();                 // throws Unavailable: no WebGPU, no adapter
 // ai:   const cfg = await enc.configure({ spec, codes, gap });   // spec { n, subch, span }; gap: modules between codes; again at a re-pick
 // ai:   const ctx = enc.attach(canvas);                        // a canvas with no 2D context
-// ai:   enc.encode(half, f0, blocks, count, cfg, parity, test); // frames f0 .. f0 + count - 1 of a half, count <= cfg.sub,
-// ai:                                                          // each codes x blocks x 472 B (test: the ids alone read)
+// ai:   enc.encode(half, f0, blocks, count, cfg, parity, test, fountain); // frames f0 .. f0 + count - 1 of a half, count <= cfg.sub,
+//   Inputs are 64-byte frame descriptors on scheduled paths or 376-byte blocks on the CPU fallback.
 // ai:   enc.present(half * cfg.batch + f, ctx, whole, cfg);    // frame f of that half, at its due time
 // ai:   enc.release(cfg);                                      // a configuration no frame still needs
 // ai:   await enc.check(blocks, count, cfg); cfg.frameMs; enc.takeGpuMs(); enc.destroy();
@@ -53,7 +55,7 @@ import { SEND_WGSL } from "./send_wgsl.mjs";
 // ai: the squares' RMS difference from the C's paint a device's frames are held under (grey levels; check)
 export const SQUARE_RMS = 0.5;
 import { init as initOb, Lizard, streamBlock, sendTables, GAP_MODULES } from "../sim/ob.mjs";
-import { ID_BYTES, idGet } from "../sim/ob.mjs";
+import { ID_BYTES, idGet, REFRESH_MAX } from "../sim/ob.mjs";
 
 // ai: A compute pipeline, compiled asynchronously with no error scope of its own, so any number of them can be in flight
 // ai: at once (2026-09-29, the worker's start: STATUS "The ramp at the start"). An error scope is the device's, pushed and
@@ -114,6 +116,8 @@ export class GpuEncoder {
     const layout = (types, visibility = GPUShaderStage.COMPUTE) => d.createBindGroupLayout({ entries: types.map((type, binding) => ({ binding, visibility, buffer: { type } })) });
     this.bgl = {
       // ai: paint: BLOCKS, TAB, SD, P; irows: SD, TW, Y, ROWS, SU, TAB, INV, P (it makes the coefficients from the data bits)
+      schedule: layout([RO, RO, RW, RW]),
+      whBlocks: layout([RO, RO, RO, RO, RW, RO]),
       paint: layout([RO, RO, RW, UN]),
       irows: layout([RO, RO, RW, UN, UN, RO, RO, UN]),
       ipic: layout([RO, RO, RW, UN]),
@@ -123,7 +127,8 @@ export class GpuEncoder {
     };
     const vs = d.createShaderModule({ label: "send present vs", code: SEND_WGSL.presentVs }), fs = d.createShaderModule({ label: "send present fs", code: SEND_WGSL.presentFs });
     // ai: The pipelines under names of their own: `present` is the method.
-    [this.paintPipe, this.rshPipe, this.rshBorderPipe, this.presentPipe] = await Promise.all([
+    [this.schedulePipe, this.paintPipe, this.rshPipe, this.rshBorderPipe, this.presentPipe] = await Promise.all([
+      computePipeline(d, { code: SEND_WGSL.schedule, layout: this.pl("schedule"), label: "send schedule" }),
       computePipeline(d, { code: SEND_WGSL.paint, layout: this.pl("paint"), label: "send paint" }),
       computePipeline(d, { code: SEND_WGSL.rsh, layout: this.pl("rsh"), label: "send rsh" }),
       computePipeline(d, { code: SEND_WGSL.rshBorder, layout: this.pl("rsh"), label: "send rsh border" }),
@@ -149,6 +154,64 @@ export class GpuEncoder {
       this.pipes.set(n, job);
     }
     return this.pipes.get(n);
+  }
+
+  // The sender's two formats (full chunks and a possible short tail) share
+  // one solved-row buffer. A change of frame dimensions keeps the file.
+  async setFountain(info, read, active) {
+    const d = this.device, [count, full, last, width] = info;
+    const base = (count - 1) * full + last, stride = this.cfg.blockStride;
+    const size = (base + 1) * stride, header = info.subarray(8 + 2 * width);
+    if (header.byteLength !== stride || size > Math.min(d.limits.maxBufferSize, d.limits.maxStorageBufferBindingSize))
+      throw new Unavailable("Wirehair rows exceed this device's limits");
+    if (!this.whPipe) {
+      // Scope shader errors to the optional packet stage. The painter can
+      // still use complete packets from the worker on this device.
+      d.pushErrorScope("validation");
+      const pipe = computePipeline(d, { code: SEND_WGSL.whBlocks, layout: this.pl("whBlocks"), label: "send Wirehair V3" });
+      const [compiled, error] = await Promise.all([pipe, d.popErrorScope()]);
+      if (error) throw new Unavailable(error.message);
+      this.whPipe = compiled;
+    }
+    if (!active()) return;
+    const chunks = new Uint32Array(2 * count);
+    for (let c = 0; c < count; c++) chunks[2 * c] = c * full;
+    chunks[2 * count - 1] = width;
+    const par = new Uint32Array([0, base, count, 1, info[5], info[7], 0, 0]);
+    const bufs = [];
+    const storage = (bytes) => {
+      const b = d.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      bufs.push(b);
+      return b;
+    };
+    try {
+      d.pushErrorScope("out-of-memory");
+      const sym = storage(size), tab = storage(8 * width), index = storage(chunks.byteLength), params = storage(par.byteLength);
+      const oom = await d.popErrorScope();
+      if (oom) throw new Unavailable(oom.message);
+      if (!active()) return;
+      d.queue.writeBuffer(tab, 0, info.subarray(8, 8 + 2 * width));
+      d.queue.writeBuffer(index, 0, chunks);
+      d.queue.writeBuffer(sym, base * stride, header);
+      // Bound the worker's temporary storage to about one full-size chunk.
+      const step = Math.max(1, Math.floor((20 << 20) / (full * stride)));
+      for (let first = 0; first < count; first += step) {
+        const rows = await read(first, Math.min(first + step, count));
+        if (!active()) return;
+        d.queue.writeBuffer(sym, first * full * stride, rows);
+      }
+      this.clearFountain();
+      this.fountain = { sym, tab, index, params, par, bufs };
+      this.log(`Wirehair V3 on WebGPU, ${count} chunks, ${size} bytes of rows`);
+    } finally {
+      if (this.fountain?.bufs !== bufs) for (const b of bufs) b.destroy();
+    }
+  }
+  clearFountain() {
+    if (!this.fountain) return;
+    for (const b of this.fountain.bufs) b.destroy();
+    this.fountain = null;
+    for (const c of this.cfgs) c.whGroup = null;
   }
 
   // ai: The encoder's steps that use the wasm's one codec run one at a time, in call order (a failed one does not stop
@@ -257,13 +320,17 @@ export class GpuEncoder {
     // ai: geometry, then the anchors' runs: send_rsh.slang's G)
     c.g = new Uint32Array([...t.g, ...t.anch]);
     c.BLOCKS = buf(c.sizes.BLOCKS, U.STORAGE | U.COPY_DST);
+    c.whIds = buf(c.R * c.V * 8, U.STORAGE | U.COPY_SRC);
+    c.frames = buf(c.sub * 64, U.STORAGE | U.COPY_DST);
+    c.pattern = buf(4 * (1 + c.codes * c.V * (REFRESH_MAX + 1)), U.STORAGE | U.COPY_DST);
+    c.history = buf(c.codes * c.V * 8, U.STORAGE);
     c.staging = new Uint8Array(c.sizes.BLOCKS);
     // ai: INV, a disc entry's frame coefficient (bit 31 conjugated): the size's UV turned round (an entry past the
     // ai: format's coefficients irows makes zero)
     const inv = new Uint32Array(t.uv.length);
     for (let i = 0; i < t.uv.length; i++) inv[t.uv[i] & 0x7fffffff] = (i | (t.uv[i] & 0x80000000)) >>> 0;
     const INV = buf(4 * inv.length, U.STORAGE | U.COPY_DST, inv);
-    c.SD = buf(c.sizes.SD, U.STORAGE);
+    c.SD = buf(c.sizes.SD, U.STORAGE | (c.psk8 ? U.COPY_DST : 0));
     const PU = buf(4 * t.pu.length, U.UNIFORM | U.COPY_DST, t.pu);
     const TW = buf(8 * n, U.STORAGE | U.COPY_DST, t.tw);
     const ROWS = buf(4 * t.rows.length, U.UNIFORM | U.COPY_DST, t.rows);
@@ -276,6 +343,8 @@ export class GpuEncoder {
     c.PG = buf(4 * t.G_WORDS, U.UNIFORM | U.COPY_DST, c.g);
     c.FRAME = [buf(c.sizes.FRAME, U.STORAGE | U.COPY_SRC), buf(c.sizes.FRAME, U.STORAGE | U.COPY_SRC)];
     const group = (k, list) => d.createBindGroup({ layout: this.bgl[k], entries: list.map((r, binding) => ({ binding, resource: r.buffer ? r : { buffer: r } })) });
+    c.fileSchedule = group("schedule", [c.frames, c.pattern, c.history, c.whIds]);
+    c.testSchedule = group("schedule", [c.frames, c.pattern, c.history, c.BLOCKS]);
     c.paintGroup = group("paint", [c.BLOCKS, this.TAB, c.SD, PU]);
     c.PU = PU;
     c.irowsGroup = group("irows", [c.SD, TW, Y, ROWS, SU, this.TAB, INV, PU]);
@@ -309,21 +378,38 @@ export class GpuEncoder {
     this.device.queue.writeBuffer(c.BORDER, 0, grey);
   }
 
-  // ai: count frames (1 to c.sub) into frames f0 .. f0 + count - 1 of half h (0 or 1), one submission: each frame codes x
-  // ai: V blocks of 472 bytes, each block its id then its payload (sim/ob.mjs frameBlocks), frame after frame. The
-  // ai: frame offset goes in G before the submission, in queue order. parity: the first frame's count (the sender's
-  // ai: count of painted pictures mod 4; each frame after it one more), which the pilots carry (SPEC 7.3). test: the
-  // ai: blocks are the test stream's, each read for its id alone and its payload made by PAINT (BLAKE3 of the id, SPEC
-  // ai: 9.3; Params' dims.w bit 31), so a block's bytes past its id may be anything (lizard-web/send-worker.mjs leaves
-  // ai: them unwritten).
-  encode(h, f0, blocks, count, c = this.cfg, parity = 0, test = false) {
+  // One submission paints count frames in half h from the supplied
+  // descriptors or explicit blocks. Parity is the first frame's pilot count.
+  encode(h, f0, blocks, count, c = this.cfg, parity = 0, test = false, fountain = false, pattern = undefined) {
     const d = this.device, per = c.codes * c.V, R = count * c.codes;
-    if (count < 1 || count > c.sub || f0 + count > c.batch || blocks.length !== count * per * c.B) throw new Error(`an encode is 1 to ${c.sub} frames of ${per} blocks of ${c.B} B within a half of ${c.batch}, got ${count} frames from ${f0} in ${blocks.length} B`);
-    // ai: under test each block's first ID_BYTES (12) alone, packed (PAINT reads the id's three words there), else the blocks at
-    // ai: the plan's block stride (core/tx/send_plan.h BLOCK_BYTES)
-    const at = test ? ID_BYTES : c.blockStride, take = test ? ID_BYTES : c.B;
-    for (let i = 0; i < count * per; i++) c.staging.set(blocks.subarray(i * c.B, i * c.B + take), i * at);
-    d.queue.writeBuffer(c.BLOCKS, 0, c.staging, 0, count * per * at);
+    // The self-check can still supply explicit test vectors. Continuous
+    // test and file streams receive a PacketFrame per frame instead.
+    const scheduled = fountain || (test && pattern !== undefined);
+    const stride = scheduled ? 64 : per * c.B;
+    if (count < 1 || count > c.sub || f0 + count > c.batch || blocks.length !== count * stride)
+      throw new Error(`invalid encode of ${count} frames from ${f0}, expected ${stride} bytes per frame`);
+    if (scheduled) {
+      if (pattern) {
+        c.mixed = pattern[0] > 1;
+        d.queue.writeBuffer(c.pattern, 0, pattern);
+      }
+      // Same bound as GpuSchedule::record for 32-bit slot arithmetic.
+      const compact = !c.mixed && per * count <= 16384;
+      new DataView(blocks.buffer, blocks.byteOffset).setUint32(60, per | (count << 16) | (compact ? 0x80000000 : 0), true);
+      d.queue.writeBuffer(c.frames, 0, blocks, 0, compact ? 64 : blocks.byteLength);
+    }
+    if (fountain) {
+      const { sym, tab, index, params, par } = this.fountain;
+      c.whGroup ??= d.createBindGroup({ layout: this.bgl.whBlocks,
+        entries: [sym, c.whIds, tab, index, c.BLOCKS, params].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+      par[0] = count * per;
+      d.queue.writeBuffer(params, 0, par);
+    } else if (!scheduled) {
+      // The test stream reads only the first ID_BYTES per block, packed.
+      const at = test ? ID_BYTES : c.blockStride, take = test ? ID_BYTES : c.B;
+      for (let i = 0; i < count * per; i++) c.staging.set(blocks.subarray(i * c.B, i * c.B + take), i * at);
+      d.queue.writeBuffer(c.BLOCKS, 0, c.staging, 0, count * per * at);
+    }
     d.queue.writeBuffer(c.GU, 36, new Uint32Array([f0]));
     d.queue.writeBuffer(c.PU, 4 * (c.pDims + 3), new Uint32Array([((parity & 3) | (c.codes << 2) | (test ? 0x80000000 : 0)) >>> 0]));
     const enc = d.createCommandEncoder(), t = this.timer(), K = this.profile ? STAGES.length : 1;
@@ -340,6 +426,16 @@ export class GpuEncoder {
     let p = null;
     stages.forEach((st, k) => {
       if (!p || this.profile) p = enc.beginComputePass(t ? { timestampWrites: { querySet: t.qs, beginningOfPassWriteIndex: this.profile ? 2 * k : 0, endOfPassWriteIndex: this.profile ? 2 * k + 1 : 1 } } : {});
+      if (!k && scheduled) {
+        p.setPipeline(this.schedulePipe);
+        p.setBindGroup(0, test ? c.testSchedule : c.fileSchedule);
+        p.dispatchWorkgroups(Math.ceil(per * (c.mixed ? 1 : count) / 64));
+      }
+      if (!k && fountain) {
+        p.setPipeline(this.whPipe);
+        p.setBindGroup(0, c.whGroup);
+        p.dispatchWorkgroups(Math.ceil(count * per / 2));
+      }
       if (st) { const [pipe, group, n] = st; p.setPipeline(pipe); p.setBindGroup(0, group); p.dispatchWorkgroups(...n); }
       if (this.profile || k === stages.length - 1) p.end();
     });
@@ -471,6 +567,7 @@ export class GpuEncoder {
   // ai: A configure still running on the chain throws at its next step (dead) and frees its own Lizard.
   destroy() {
     this.dead = true;
+    this.clearFountain();
     if (this.cfg && this.cfg.lizard === codec.lizard) { codec.lizard?.free(); codec.lizard = null; }
     for (const c of [...this.cfgs]) this.release(c);
     this.device.destroy();

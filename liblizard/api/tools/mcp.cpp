@@ -190,7 +190,7 @@ json geometryJson(const liz_geometry& g) {
 }
 const char* TIER_NAMES[LIZ_TIERS] = {"8-PSK 4/5", "8-PSK 2/3", "QPSK 6/7", "QPSK 3/4", "QPSK 2/3", "QPSK 1/2"};
 
-// ai: a block's id: bytes 0 to 4 the 16-bit source block over the 24-bit symbol, 5 to 10 the 48-bit TOI (little-endian)
+// Two little-endian 48-bit fields, the chunk and packet ID followed by the TOI.
 uint64_t le(const uint8_t* p, int n) { uint64_t v = 0; for (int i = n - 1; i >= 0; i--) v = v << 8 | p[i]; return v; }
 
 // ai: verified blocks judged against the test stream: a block is the stream's where its payload is its id's
@@ -200,10 +200,10 @@ json judge(const uint8_t* v, int count, int& bad) {
   uint8_t want[LIZ_PAYLOAD];
   for (int i = 0; i < count; i++) {
     const uint8_t* b = v + size_t(i) * LIZ_BLOCK;
-    const uint64_t id = le(b, 5);
+    const uint64_t id = le(b, 6);
     liz_stream_fill(id, want);
     if (memcmp(want, b + LIZ_ID_BYTES, LIZ_PAYLOAD) != 0) bad++;
-    if (i < 8) ids.push_back({{"source_block", id >> 24}, {"symbol", id & 0xffffff}, {"toi", le(b + 5, 6)}});
+    if (i < 8) ids.push_back({{"source_block", id >> 32}, {"symbol", uint32_t(id)}, {"toi", le(b + 6, 6)}});
   }
   return ids;
 }

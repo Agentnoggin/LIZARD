@@ -190,6 +190,8 @@ std::string Sender::configure(const TxFormat& fIn) {
     catch (const std::exception& e) { lizard_free(&probe); return std::string("no Vulkan device for the frames: ") + e.what(); }
   }
   assets_ = f.assets;
+  scheduler_.reset();
+  layout_.reset();
   int aheadFrames = std::max(1, static_cast<int>(std::lround(f.fps * f.aheadSecs)));
   uint64_t aheadBytes = f.aheadBytes;
   // ai: an export with no screen (exportStart): the ring as deep as an eighth of the device's memory allows, 1 GiB and
@@ -209,6 +211,8 @@ std::string Sender::configure(const TxFormat& fIn) {
     try {
       int own[6];
       gpuWhy_ = gpu_->configure(f.subch, f.span, f.fps, TX_GPU_FRAMES, f.codes, f.gap, aheadFrames, aheadBytes, f.margin, false, f.share45(), f.share23(), f.ownShares(own));
+      if (gpuWhy_.empty())
+        scheduler_ = std::make_unique<GpuSchedule>(*gpu_->vk(), f.assets, probe.blocks * f.codes, gpu_->frames());
       if (gpuWhy_.empty() && f.painter == 2) {
         const int k = std::min(2, gpu_->frames()), T = probe.blocks * f.codes, B = probe.block_bytes;
         std::vector<uint8_t> blocks(static_cast<size_t>(k) * T * B);
@@ -226,6 +230,7 @@ std::string Sender::configure(const TxFormat& fIn) {
     else if (f.painter == 1) { lizard_free(&probe); return "the GPU cannot paint here: " + gpuWhy_; }
   }
   if (!gpu) {
+    scheduler_.reset();
     std::string e;
     int own[6];
     try { e = gpu_->configure(f.subch, f.span, f.fps, 1, f.codes, f.gap, aheadFrames, aheadBytes, f.margin, true, f.share45(), f.share23(), f.ownShares(own)); }
@@ -236,25 +241,25 @@ std::string Sender::configure(const TxFormat& fIn) {
   // ai: way; where the GPU paints, holds the file's symbols (gpu_stream.h's budget) and makes its self-test's blocks as
   // ai: the C does, each source block's symbols go up as it is made and the GPU makes every frame's blocks from their ids (a
   // ai: later configure that paints on the CPU reads them back); else the CPU's encoders (the spill past RAM) as ever.
-  // ai: LIZ_TX_RQ=cpu: the CPU's (the lab's A/B).
-  if (xfer_ && xfer_->sourceBlocks() && holder_ == RQ_NONE) {
-    const char* rqEnv = std::getenv("LIZ_TX_RQ");
-    const bool cpuOnly = rqEnv && std::string(rqEnv) == "cpu";
+  // ai: LIZ_TX_FOUNTAIN=cpu: the CPU's (the lab's A/B).
+  if (xfer_ && xfer_->sourceBlocks() && holder_ == FOUNTAIN_NONE) {
+    const char* fountainEnv = std::getenv("LIZ_TX_FOUNTAIN");
+    const bool cpuOnly = fountainEnv && std::string(fountainEnv) == "cpu";
     std::unique_ptr<GpuStream> st;
     if (gpu && !cpuOnly) {
       try {
         st = GpuStream::create(*gpu_->vk(), f.assets, {xfer_->length(), xfer_->sbSize(), xfer_->sourceBlocks(), xfer_->controls()});
-        rqWhy_ = st->selfTest();
-        if (!rqWhy_.empty()) st.reset();
-      } catch (const std::exception& e) { st.reset(); rqWhy_ = e.what(); }
-    } else rqWhy_ = cpuOnly ? "LIZ_TX_RQ=cpu" : !gpuWhy_.empty() ? gpuWhy_ : "the CPU paints";
+        fountainWhy_ = st->selfTest();
+        if (!fountainWhy_.empty()) st.reset();
+      } catch (const std::exception& e) { st.reset(); fountainWhy_ = e.what(); }
+    } else fountainWhy_ = cpuOnly ? "LIZ_TX_FOUNTAIN=cpu" : !gpuWhy_.empty() ? gpuWhy_ : "the CPU paints";
     {
       std::lock_guard<std::mutex> l(mu_);
       stream_ = std::move(st);
-      holder_ = stream_ ? RQ_GPU : RQ_CPU;
+      holder_ = stream_ ? FOUNTAIN_GPU : FOUNTAIN_CPU;
     }
     std::lock_guard<std::mutex> x(xferMu_);
-    if (GpuStream* sp = stream_.get()) xfer_->makeOnCpu([sp](uint32_t c, const rq_enc_t* e) { return sp->put(c, e); });
+    if (GpuStream* sp = stream_.get()) xfer_->makeOnCpu([sp](uint32_t c, const wh_enc_t* e) { return sp->put(c, e); });
     else xfer_->makeOnCpu();
   }
   std::lock_guard<std::mutex> l(mu_);
@@ -415,11 +420,13 @@ void Sender::produce() {
   // ai: a frame's blocks: its codes' one after the other. room: frames made ahead of the screen, the ring's less the
   // ai: margin; with painters packing for an export (no ring read), two a painter
   const int T = blocks_ * fmt_.codes, B = blockBytes_, room = sink_ && sink_->fused ? 2 * fmt_.threads : std::max(1, depth_ - fmt_.margin);
-  std::vector<xfer_id_t> ids(T);
+  const bool scheduled = onGpu_ && (!xfer_ || !xfer_->sourceBlocks() || holder_ == FOUNTAIN_GPU);
+  bool haveHistory = false, haveData = false;
+  std::vector<xfer_id_t> ids(scheduled ? 0 : T);
   // ai: Refresh (setRefresh, setRefreshBlocks): the frame before's blocks, which a held place repeats; none at a
   // ai: configure's first frame (this thread is new), so it is new throughout
   std::vector<uint8_t> last;
-  std::vector<uint8_t> held(T);
+  std::vector<uint8_t> held(scheduled ? 0 : T);
   std::vector<xfer_id_t> hostIds;   // ai: a frame's data ids whose payloads the GPU encoder reads back (the CPU paints)
   std::vector<int> hostAt;
   std::vector<uint8_t> hostOut;
@@ -437,7 +444,33 @@ void Sender::produce() {
       if (cycle == 0) { cv_.wait_for(l, std::chrono::milliseconds(5)); continue; }
       sinkAdmit(made_);
     }
-    Job j{made_++, std::vector<uint8_t>(static_cast<size_t>(T) * B), 0};
+    Job j{made_++, {}, 0};
+    if (scheduled) {
+      if (!layout_) layout_ = std::make_shared<RefreshLayout>(scheduleLocked(), fmt_.codes);
+      j.layout = layout_;
+      j.delay = int(layout_->delays);
+      l.unlock();
+      uint32_t due;
+      const uint32_t fresh = j.layout->fresh(j.seq, haveHistory, due);
+      if (xfer_) {
+        std::lock_guard<std::mutex> x(xferMu_);
+        j.frame = xfer_->reserveFrame(fresh);
+        haveData |= j.frame.data != 0;
+        j.headers = !haveData;
+      } else {
+        j.frame = PacketFrame::test(nextId_, testToi_, fresh);
+        nextId_ += fresh;
+      }
+      if (j.layout->delays > 1) j.frame.due = due;
+      j.data = int(j.frame.data);
+      haveHistory = true;
+      l.lock();
+      dataOf_[j.seq] = j.data;
+      jobs_.push_back(std::move(j));
+      cv_.notify_all();
+      continue;
+    }
+    j.blocks.resize(static_cast<size_t>(T) * B);
     const std::vector<int> sched = scheduleLocked();
     if (!sched.empty()) j.delay = refresh::clampDelay(*std::max_element(sched.begin(), sched.end()));
     l.unlock();
@@ -451,17 +484,26 @@ void Sender::produce() {
       }
       // ai: a file's data payloads: the transfer's (the CPU's encoders), none where the GPU makes them in the encode (the
       // ai: GPU paints), or read back from the GPU (the CPU paints a file whose blocks the GPU makes)
-      const bool gpuFile = holder_.load() == RQ_GPU;
+      const bool gpuFile = holder_.load() == FOUNTAIN_GPU;
       hostIds.clear();
       hostAt.clear();
       for (int t = 0, k = 0; t < T; t++) {
         uint8_t* o = j.blocks.data() + static_cast<size_t>(t) * B;
         if (held[t]) { std::memcpy(o, last.data() + static_cast<size_t>(t) * B, static_cast<size_t>(B)); continue; }
+        if (xfer_ && !gpuFile) {
+          int n = 1;
+          while (t + n < T && !held[t + n]) ++n;
+          try { j.data += xfer_->blocks(ids.data() + k, n, o); }
+          catch (const std::exception& e) { err = e.what(); break; }
+          k += n;
+          t += n - 1;
+          continue;
+        }
         const xfer_id_t id = ids[k++];
         xfer_id_put(o, id);
         xfer_toi_put(o, xfer_ ? xfer_->toiFor(id) : testToi_);   // ai: every id under its TOI: the file's, its session header's or the test stream's
         if (xfer_) {
-          if (!gpuFile || control(id)) xfer_->block(id, o + ID_BYTES);
+          if (control(id)) xfer_->block(id, o + ID_BYTES);
           else if (!onGpu_) { hostIds.push_back(id); hostAt.push_back(t); }
         } else if (!onGpu_) stream_fill(id, o + ID_BYTES, PAYLOAD);   // ai: the GPU makes the test stream from the id itself
         if (!xfer_ || xfer_->isFileData(id)) j.data++;   // ai: the file's new data blocks only: a repeat and the header add nothing to the cycle
@@ -478,7 +520,7 @@ void Sender::produce() {
     }
     if (!err.empty()) {
       l.lock();
-      error_ = "the GPU's RaptorQ stopped: " + err;
+      error_ = "Wirehair V3 stopped: " + err;
       cv_.notify_all();
       return;
     }
@@ -615,12 +657,12 @@ void Sender::paintGpu() {
   const int R = gpu_->frames(), D = std::max(1, gpu_->depth());
   bool host = false;
   double budget = 0;
-  int BB = 0;
+  int slots = 0;
   {
     std::lock_guard<std::mutex> l(mu_);
     host = fmt_.hostFrames;
     budget = 500.0 / std::max(60, fmt_.fps);
-    BB = blockBytes_;
+    slots = blocks_ * fmt_.codes;
   }
   const char* tb = std::getenv("LIZ_TX_BATCH");
   const bool batched = !(tb && std::string(tb) == "0");
@@ -629,6 +671,7 @@ void Sender::paintGpu() {
   std::vector<std::vector<uint8_t>> outs(R);
   std::vector<uint8_t> blocks;
   std::vector<Job> js;
+  std::vector<PacketFrame> batch(R);
   // ai: frames painted ahead: those ready and those in flight (counted as painted: a start that counted only the ready
   // ai: ones stayed in its catch-up with encodes in flight, an encode a frame, the S26's CPU a frame +40%)
   int inFlight = 0;
@@ -682,26 +725,31 @@ void Sender::paintGpu() {
     if (due() && fl.size() < flights) {
       const int room = D - static_cast<int>(jobs_.front().seq % static_cast<uint64_t>(D));
       const bool catchUp = !batched || ahead() < D / 4;
-      const int k = std::min({catchUp ? R : fitOf(), static_cast<int>(jobs_.size()), room});
+      int k = std::min({catchUp ? R : fitOf(), static_cast<int>(jobs_.size()), room});
+      // One immutable refresh table per dispatch. Split across warm-up,
+      // settings changes and border clock changes, even with jobs in flight.
+      for (int i = 1; i < k; ++i)
+        if (jobs_[i].layout != jobs_[0].layout || jobs_[i].headers != jobs_[0].headers || jobs_[i].delay != jobs_[0].delay) { k = i; break; }
       js.clear();
       for (int i = 0; i < k; i++) { js.push_back(std::move(jobs_.front())); jobs_.pop_front(); }
       if (host) for (int i = 0; i < k; i++) if (outs[i].empty() && !spare_.empty()) { outs[i] = std::move(spare_.back()); spare_.pop_back(); }
       l.unlock();
-      const size_t per = js[0].blocks.size();
-      blocks.resize(per * k);
-      for (int i = 0; i < k; i++) std::memcpy(blocks.data() + per * i, js[i].blocks.data(), per);
       std::string err;
-      // ai: a file whose blocks the GPU makes: an encode naming any data block takes every block from the stream in its
-      // ai: own submission, the ids alone handed over (the producer left their payloads empty); the test stream's ids go
-      // ai: packed (encode's test)
       std::function<void(wg::Encoder&)> fill;
-      bool viaStream = false;
-      if (xfer_ && holder_.load() == RQ_GPU)
-        for (size_t t = 0; !viaStream && t < blocks.size(); t += static_cast<size_t>(BB)) viaStream = !control(xfer_id_get(blocks.data() + t));
-      if (viaStream) fill = [&](wg::Encoder& e) {
-        stream_->blocks(e, gpu_->blocksBuffer(), blocks.data(), static_cast<uint32_t>(blocks.size() / static_cast<size_t>(BB)), static_cast<size_t>(BB),
-                        static_cast<uint32_t>(static_cast<size_t>(R) * per / static_cast<size_t>(BB)));
-      };
+      if (js[0].headers) {
+        fill = [&](wg::Encoder& e) { scheduler_->headers(e, *xfer_, gpu_->blocksBuffer(), k); };
+      } else if (js[0].layout) {
+        for (int i = 0; i < k; ++i) batch[i] = js[i].frame;
+        fill = [&](wg::Encoder& e) {
+          auto out = gpu_->blocksBuffer();
+          scheduler_->record(e, js[0].layout, batch.data(), k, xfer_ ? nullptr : out);
+          if (xfer_) stream_->blocks(e, out, scheduler_->ids(), uint32_t(slots * k), *xfer_);
+        };
+      } else {
+        const size_t per = js[0].blocks.size();
+        blocks.resize(per * k);
+        for (int i = 0; i < k; i++) std::memcpy(blocks.data() + per * i, js[i].blocks.data(), per);
+      }
       Flight f;
       for (const Job& j : js) f.seqs.push_back(j.seq);
       try {
@@ -1261,11 +1309,13 @@ uint32_t Sender::ringRowWords() const { return gpu_ ? gpu_->rowWords() : 0; }
 // ai: Refresh (sender.h setRefresh, setRefreshBlocks), each delay held to 1 .. refresh::MAX
 void Sender::setRefresh(const int rate[OB_TIERS]) {
   std::lock_guard<std::mutex> l(mu_);
+  layout_.reset();
   for (int r = 0; r < OB_TIERS; r++) byRate_[r] = refresh::clampDelay(rate[r]);
 }
 bool Sender::setRefreshBlocks(const std::vector<int>& place) {
   std::lock_guard<std::mutex> l(mu_);
   if (place.size() != static_cast<size_t>(blocks_)) return false;
+  layout_.reset();
   byPlace_.clear();
   for (const int e : place) byPlace_.push_back(refresh::clampDelay(e));
   return true;
@@ -1289,7 +1339,7 @@ bool Sender::seed(uint32_t seed) {
 // ai: GPU's: frames an encode), painter ("gpu" or "cpu"), device (the GPU's), gpuWhy (why not the GPU where it was
 // ai: asked for), ahead (painted, not shown), side, test, and for a file source blocks, made (the source blocks made so far), rq
 // ai: ("gpu": the GPU makes the blocks from the CPU's solved source blocks, "cpu": the CPU's encoders; "" before the first
-// ai: configure), rqWhy (why not the GPU), cycle (data blocks a cycle), pass (cycles
+// ai: configure), fountainWhy (why not the GPU), cycle (data blocks a cycle), pass (cycles
 // ai: shown, 1 the first), root, seed (the schedule's, 2026-11-14); refresh (setRefresh's four delays, 6/7 to 1/2) and
 // ai: refreshPlaces (setRefreshBlocks's per place in force; offeredKBs counts new data blocks alone, a repeat none);
 // ai: fresh (the share of a frame's blocks new in each frame: the sum of 1/delay over the places, over their count; 1
@@ -1337,7 +1387,7 @@ std::string Sender::stats() {
     const uint32_t cycle = xfer_->cycle();
     o.precision(2);
     o << ",\"sourceBlocks\":" << xfer_->sourceBlocks() << ",\"made\":" << xfer_->madeCount()
-      << ",\"rq\":\"" << (holder_ == RQ_GPU ? "gpu" : holder_ == RQ_CPU ? "cpu" : "") << "\",\"rqWhy\":\"" << esc(rqWhy_) << "\""
+      << ",\"fountain\":\"" << (holder_ == FOUNTAIN_GPU ? "gpu" : holder_ == FOUNTAIN_CPU ? "cpu" : "") << "\",\"fountainWhy\":\"" << esc(fountainWhy_) << "\""
       << ",\"cycle\":" << cycle << ",\"pass\":" << (cycle ? 1.0 + static_cast<double>(dataAll_) / cycle : 1.0)
       << ",\"root\":\"" << xfer_->rootHex() << "\",\"seed\":" << xfer_->seed();
   }

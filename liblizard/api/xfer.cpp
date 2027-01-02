@@ -12,21 +12,11 @@
 #include "api.hpp"
 #include "xfer_rx_core.h"
 #include "refresh.h"
-#include "xfer_tx.h"
+#include "tx.hpp"
 
 extern "C" {
 #include "xfer.h"
 }
-
-struct liz_tx {
-  std::vector<uint8_t> owned;
-  std::unique_ptr<lizard::XferTx> x;   // ai: null for the test stream
-  uint32_t next = 0;    // ai: the test stream's next bare id
-  uint64_t toi = 1;     // ai: and its TOI (48 bits)
-  bool made = false;    // ai: its first frame made (its TOI then fixed)
-  uint64_t length = 0;
-  std::vector<xfer_id_t> ids;
-};
 
 struct liz_rx {
   std::unique_ptr<lizard::XferRxCore> core;
@@ -66,7 +56,7 @@ LIZ_API liz_tx* liz_tx_new(const uint8_t* data, size_t length, const char* name,
 LIZ_API liz_tx* liz_tx_new_sized(const uint8_t* data, size_t length, const char* name, int flags, int sbLog2) {
   return guardNew<liz_tx>([&] {
     need(data || !length, "the file's bytes");
-    need(sbLog2 >= XFER_LOG2_MIN && sbLog2 <= XFER_LOG2_MAX, "sb_log2 within the session header's (10 to 24)");
+    need(sbLog2 >= XFER_LOG2_MIN && sbLog2 <= XFER_LOG2_MAX, "sb_log2 within the session header's (10 to 26)");
     std::vector<uint8_t> owned;
     if (flags & LIZ_TX_COPY) owned.assign(data, data + length);
     return fileTx(std::move(owned), data, length, name, flags, sbLog2);
@@ -76,7 +66,7 @@ LIZ_API liz_tx* liz_tx_new_sized(const uint8_t* data, size_t length, const char*
 LIZ_API liz_tx* liz_tx_new_read(liz_read_fn read, void* user, uint64_t length, const char* name, int flags, int sbLog2, const char* spillDir) {
   return guardNew<liz_tx>([&] {
     need(read, "a reader");
-    need(sbLog2 == -1 || (sbLog2 >= XFER_LOG2_MIN && sbLog2 <= XFER_LOG2_MAX), "sb_log2 -1 or within the session header's (10 to 24)");
+    need(sbLog2 == -1 || (sbLog2 >= XFER_LOG2_MIN && sbLog2 <= XFER_LOG2_MAX), "sb_log2 -1 or within the session header's (10 to 26)");
     xfer_header_t h{};
     const int k = sbLog2 >= 0 ? sbLog2 : xfer_sb_log2_for(length);
     if (k < 0 || xfer_header_init(&h, length, k)) throw Error(LIZ_E_TOOBIG, "the file is too large for the transfer's source blocks");
@@ -172,26 +162,22 @@ LIZ_API int liz_refresh_held(const int* place, int blocks, int total, uint64_t s
 LIZ_API int liz_tx_next(liz_tx* t, int n, uint8_t* blocks) {
   return guard([&] {
     need(t && blocks && n >= 1, "a sender, at least a block and a place for them");
-    t->ids.resize(size_t(n));
     if (t->x) {
+      t->ids.resize(size_t(n));
       const std::string f = t->x->fault();   // ai: a worker that failed to make a source block: the file cannot all go
       if (!f.empty()) throw Error(LIZ_E_TOOBIG, f);
       t->x->frameIds(t->ids.data(), n);
+      return t->x->blocks(t->ids.data(), n, blocks);
     }
-    else {
-      for (int i = 0; i < n; i++) t->ids[i] = t->next++;
-      t->made = true;
-    }
-    int data = 0;
+    t->made = true;
     for (int i = 0; i < n; i++) {
+      const xfer_id_t id = t->next++;
       uint8_t* o = blocks + size_t(i) * LIZ_BLOCK;
-      xfer_id_put(o, t->ids[i]);
-      xfer_toi_put(o, t->x ? t->x->toiFor(t->ids[i]) : t->toi);   // ai: every id under its TOI: the file's, its session header's or the test stream's
-      if (t->x) t->x->block(t->ids[i], o + LIZ_ID_BYTES);
-      else stream_fill(t->ids[i], o + LIZ_ID_BYTES, LIZ_PAYLOAD);
-      data += t->x ? t->x->isFileData(t->ids[i]) : 1;
+      xfer_id_put(o, id);
+      xfer_toi_put(o, t->toi);
+      stream_fill(id, o + LIZ_ID_BYTES, LIZ_PAYLOAD);
     }
-    return data;
+    return n;
   });
 }
 

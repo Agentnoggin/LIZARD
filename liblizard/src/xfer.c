@@ -8,6 +8,7 @@
 static void put_le(uint8_t *p, uint64_t v, int n) { for (int i = 0; i < n; i++) p[i] = (uint8_t)(v >> 8 * i); }
 
 uint32_t xfer_source_blocks(uint64_t length, int sb_log2) {
+  if (length >> XFER_LENGTH_BITS) return 0;
   if (sb_log2 < XFER_LOG2_MIN || sb_log2 > XFER_LOG2_MAX) return 0;
   const uint64_t n = (length >> sb_log2) + ((length & ((1ull << sb_log2) - 1)) != 0);
   return n > XFER_MAX_SOURCE_BLOCKS ? 0 : (uint32_t)n;
@@ -184,8 +185,8 @@ void xfer_b3_subtree(const uint8_t *in, size_t len, uint64_t counter, int root, 
 }
 
 static void stream_hasher(uint64_t id, blake3_hasher *h) {
-  uint8_t seed[5];
-  put_le(seed, id, 5);
+  uint8_t seed[XFER_ID_BARE_BYTES];
+  xfer_id_put(seed, id);
   blake3_hasher_init(h);
   blake3_hasher_update(h, seed, sizeof seed);
 }
@@ -286,7 +287,7 @@ int xfer_desc_write(const xfer_header_t *h, uint8_t *out) {
   // ai: the names' room a sender keeps (xfer_sender_cut), so every description it writes fits its block; a reader takes
   // ai: any sender's name to XFER_SENDER_MAX in a map that fits
   if ((size_t)h->name_len + h->sender_len > XFER_NAMES_MAX) return XFER_ERR;
-  // ai: the deterministic form: shortest heads, the keys in ascending order of their bytes (3 to 6, then -1); the TOI
+  // ai: the deterministic form: shortest heads, the keys in ascending order of their bytes (0, 4 to 6, then -1 and -2); the TOI
   // ai: not written, a receiver deriving it from these bytes (xfer_toi_of)
   const int pairs = 3 + (h->name_len != 0) + (h->compression != 0) + (h->sender_len != 0);   // ai: k, length, root always
   size_t n = cb_put(out, CB_MAP, (uint64_t)pairs);
@@ -337,8 +338,9 @@ int xfer_desc_read(const uint8_t *desc, size_t len, xfer_toi_t self_toi, xfer_he
     const uint8_t *val = desc + at + vh;
     const size_t left = len - at - (size_t)vh;
     switch (key) {
+      case 3: return XFER_ERR;  // incompatible legacy fountain, even if both keys are present
       case XFER_K_LOG2: if (mt != CB_UINT || v > 63) return XFER_ERR; h->sb_log2 = (uint8_t)v; have |= 2; break;
-      case XFER_K_LENGTH: if (mt != CB_UINT || v >> 40) return XFER_ERR; h->length = v; have |= 4; break;
+      case XFER_K_LENGTH: if (mt != CB_UINT || v >> XFER_LENGTH_BITS) return XFER_ERR; h->length = v; have |= 4; break;
       case XFER_K_ROOT: if (mt != CB_BYTES || v != XFER_CV || left < XFER_CV) return XFER_ERR; memcpy(h->root, val, XFER_CV); have |= 8; break;
       case XFER_K_NAME: if (mt != CB_TEXT || v > XFER_NAME_MAX || left < v) return XFER_ERR; h->name_len = (uint8_t)v; memcpy(h->name, val, (size_t)v); break;
       case XFER_K_COMPRESSION:

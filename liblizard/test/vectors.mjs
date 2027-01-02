@@ -5,6 +5,7 @@
 //   node test/vectors.mjs [path/to/ob.mjs]      from liblizard/, about 20 s; default build/ob.mjs, the codec's module
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
+import { idPut } from "../sim/ob.mjs";
 
 const path = process.argv[2] ?? "build/ob.mjs";
 const M = await (await import(resolve(path))).default();
@@ -288,7 +289,7 @@ for (const [B, exp] of [
   want("7.4 frame slots packed sha256", sha(pack(e.slots)), "97cf3be7543b3208a32a02ee32c479cd6762f61830f93c3b22e739d884bffcb0");
 }
 // ai: 7.10 and 7.11, the transfer: each of 7.10's files (byte i = i mod 251) a send of its own under its description's TOI,
-// ai: its session header under 0x5E55105A17C0 + its index: the TOI, the description's bytes, SHA-256 of the 460-byte
+// ai: its session header under 0x5E55105A17C0 + its index: the TOI, the description's bytes, SHA-256 of the 364-byte
 // ai: session header, the values made source block by source block combining to the root and not with a bit of the last changed;
 // ai: BLAKE3's 1 KiB chunks' chaining values; 7.11's key rule on vector.bin's description; the packed form; names cut; the ids.
 {
@@ -316,11 +317,11 @@ for (const [B, exp] of [
     return r ? "refused" : `critical ${v[8]} compression ${v[7]} toi ${toiHex((v[10] >>> 0) * 2 ** 32 + (v[9] >>> 0))}`;
   };
   const W = {
-    0: ["0x8D3F19D8EFAE", "a303160400055820af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262", "484abd9c209301791b440a91cd2194a752bedc683765cf481100cfd1a82fb5ae"],
-    1025: ["0xA1BA9CEE1449", "a3030b04190401055820d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444", "ab666b761779fc58e997c1e7b71fb62cc1086fe9f1de7aef328805b876a528a2"],
-    8193: ["0x773AC31C842D", "a3030a04192001055820bab6c09cb8ce8cf459261398d2e7aef35700bf488116ceb94a36d0f5f1b7bc3b", "776cf212724d82f2ef391daa316635f3ac166f61906ac2e83069be858417d03f"],
-    31744: ["0x8718B45605A9", "a4030a04197c0005582062b6960e1a44bcc1eb1a611a8d6235b6b4b78f32e7abc4fb4c6cdcce94895c47066a766563746f722e62696e", "63039f94cf9a0e153ac743df779f02c1864dc09697fb84c7ffb13483c7cca067"],
-    102400: ["0xC84630CA74E7", "a3030a041a00019000055820bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085", "da8161432dd817a32b19379a5dd551085b74c912028177ef6aa804d121894977"],
+    0: ["0xF4638E88B85E", "a300160400055820af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262", "36eea58b4aa97953f006d6e9a22f8a42720e88d3c378f14bf13a8a3c8fd4c925"],
+    1025: ["0x17EBF25CF0C4", "a3000b04190401055820d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444", "723f3869bac7eb8399ea93b6973640c4ba598b4ba01cc42685712d7af025efc3"],
+    8193: ["0x783E1CE54427", "a3000a04192001055820bab6c09cb8ce8cf459261398d2e7aef35700bf488116ceb94a36d0f5f1b7bc3b", "cb5e75860af92e9e5eb0dc92bd3a65201571752f394787bc4720eae64532b746"],
+    31744: ["0xC7BDDA0E1EFE", "a4000a04197c0005582062b6960e1a44bcc1eb1a611a8d6235b6b4b78f32e7abc4fb4c6cdcce94895c47066a766563746f722e62696e", "ca89c45395435f623fbad263355ca187cc45c739b179dd4a38fa6ae6701816aa"],
+    102400: ["0xD9767574B1BB", "a3000a041a00019000055820bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085", "911f88f3830d31009eeea3ac6eea6e4ddf87d5ef05e8b3515f69e4f45732fc00"],
   };
   [[0, 22], [1025, 11], [8193, 10], [31744, 10, "vector.bin"], [102400, 10]].forEach(([len, k, name], i) => {
     const { root, cvs, C } = rootOf(file(len), k), d = describe(len, k, root, name ?? "");
@@ -339,26 +340,27 @@ for (const [B, exp] of [
   want("7.10 chunk 0's chaining value", hex(cvOf(f.subarray(0, 1024), 0, 10)), "5c9e654411e393d1f4bec710ccd5bc5669ab177d610a0eb691fcfee92fb4e8b1");
   want("7.10 chunk 30 of the 31,744-byte file", hex(cvOf(f.subarray(30720, 31744), 30, 10)), "a6b76fabdd73c356e0a57cd84e53c562b819b21f140425029385c1574fe985f7");
   want("7.10 chunk 8 of the 8,193-byte file", hex(cvOf(file(8193).subarray(8192), 8, 10)), "0c89b23aaf0f396fe25995d42f7d6f3c7b1e18b59d9c778b06688325f44016de");
-  // ai: 7.10's ids: the bare id in bytes 0 to 4, the TOI in 5 to 10, byte 11 reserved; the kind by the bare id
-  for (const [toi, sbn, esi, bytes, kind] of [[1, 0, 0, "000000000001000000000000", 0], [1, 1, 5, "050000010001000000000000", 0], [1, 65534, 16777215, "fffffffeff01000000000000", 0],
-    [1, 65535, 0, "000000ffff01000000000000", 1], [1, 65535, 1, "010000ffff01000000000000", -1], [0xc0c18f62683c, 1, 5, "05000001003c68628fc1c000", 0],
-    [0xc0c18f62683c, 0, 31, "1f000000003c68628fc1c000", 0], [0x5e55105a17c3, 65535, 0, "000000ffffc3175a10555e00", 1]]) {
-    const bare = M._xfer_id_of(sbn, esi), b = Buffer.alloc(12); b.writeUIntLE(bare, 0, 5); b.writeUIntLE(toi, 5, 6);
+  // The six-byte bare ID and the six-byte TOI are both little-endian.
+  for (const [toi, sbn, esi, bytes, kind] of [[1, 0, 0, "000000000000010000000000", 0], [1, 1, 5, "050000000100010000000000", 0], [1, 65534, 4294967295, "fffffffffeff010000000000", 0],
+    [1, 65535, 0, "00000000ffff010000000000", 1], [1, 65535, 1, "01000000ffff010000000000", -1], [0xc0c18f62683c, 1, 5, "0500000001003c68628fc1c0", 0],
+    [0xc0c18f62683c, 0, 31, "1f00000000003c68628fc1c0", 0], [0x5e55105a17c3, 65535, 0, "00000000ffffc3175a10555e", 1]]) {
+    const bare = M._xfer_id_of(sbn, esi), b = Buffer.alloc(12);
+    idPut(b, 0, bare, toi);
     want(`7.10 id TOI ${toiHex(toi)} SBN ${sbn} ESI ${esi}`, `${hex(b)} ${M._xfer_kind_of(bare)}`, `${bytes} ${kind}`);
   }
   // ai: 7.11: vector.bin's description under its session's TOI and under its own as the session's; a pair after its last
   const v = describe(31744, 10, rootOf(f, 10).root, "vector.bin"), S = SESSION0 + 3;
-  want("7.11 vector.bin under its own TOI as the session's", read(v, 0x8718b45605a9), "refused");
+  want("7.11 vector.bin under its own TOI as the session's", read(v, 0xc7bdda0e1efe), "refused");
   // ai: the sender's name (-2, "LIZARD") no part of the TOI: vector.bin's own; -2 not a text string refused; -3 an unknown elective
-  for (const [label, pair, exp] of [["2: true", [0x02, 0xf5], "critical 1 compression 0 toi 0x98268C57FDBE"], ["-3: true", [0x22, 0xf5], "critical 0 compression 0 toi 0x16EC287108A2"],
-    ["-1: 7", [0x20, 0x07], "critical 0 compression 7 toi 0x60084FCC7AB6"], ["-1: true", [0x20, 0xf5], "refused"], ["3: 10 again", [0x03, 0x0a], "refused"],
-    ['-2: "LIZARD"', [0x21, 0x66, 0x4c, 0x49, 0x5a, 0x41, 0x52, 0x44], "critical 0 compression 0 toi 0x8718B45605A9"], ["-2: true", [0x21, 0xf5], "refused"]]) {
+  for (const [label, pair, exp] of [["2: true", [0x02, 0xf5], "critical 1 compression 0 toi 0xA4108A5A237D"], ["-3: true", [0x22, 0xf5], "critical 0 compression 0 toi 0x408FC6ED2D6A"],
+    ["-1: 7", [0x20, 0x07], "critical 0 compression 7 toi 0x0C19052448CD"], ["-1: true", [0x20, 0xf5], "refused"], ["0: 10 again", [0x00, 0x0a], "refused"],
+    ['-2: "LIZARD"', [0x21, 0x66, 0x4c, 0x49, 0x5a, 0x41, 0x52, 0x44], "critical 0 compression 0 toi 0xC7BDDA0E1EFE"], ["-2: true", [0x21, 0xf5], "refused"]]) {
     const x = new Uint8Array(v.length + pair.length); x.set(v); x[0]++; x.set(pair, v.length);
     want(`7.11 vector.bin with {${label}} after its last`, read(x, S), exp);
   }
   const z = describe(31744, 10, rootOf(f, 10).root, "vector.bin.zst", 1);
   want("7.11 vector.bin.zst's description", `${z.length} ${hex(z.subarray(z.length - 17))}`, "60 6e766563746f722e62696e2e7a73742001");
-  want("7.11 vector.bin.zst's session header sha256", sha(header(z)), "4f5da1fb1700dc5fdbef183138f7623790c742f3f2d9856cd7e676aacee27976");
+  want("7.11 vector.bin.zst's session header sha256", sha(header(z)), "538c0fb95bd9efa7cf38a2255c31e5724d7dad701de0cb27527b736d04cdffb5");
   for (const [nm, exp] of [["a".repeat(296) + ".pdf", "a".repeat(251) + ".pdf"], ["c".repeat(292) + ".tar.zst", "c".repeat(247) + ".tar.zst"], ["b".repeat(300), "b".repeat(255)]]) {
     const b = enc.encode(nm), p = put(b), o = M._malloc(255), n = M._xfer_name_cut_of(p, b.length, o), got = Buffer.from(M.HEAPU8.slice(o, o + n)).toString(); [p, o].forEach((q) => M._free(q));
     want(`7.11 a ${b.length}-byte name (${nm.slice(-8)}) cut`, got === exp ? `${n} B as the SPEC` : got, `${exp.length} B as the SPEC`);

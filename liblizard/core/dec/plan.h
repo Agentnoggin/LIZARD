@@ -8,6 +8,9 @@ namespace lizard::plan {
 // ai: The tree's version: what the host makes and reads of a variant (core/dec/build.cpp) against gen's index of it
 // ai: (setup/<variant>.json treeVersion, liblizard/gen/gen.mjs TREE_VERSION): raised in both places whenever what the
 // ai: host takes from gen changes, so an index of another version is refused before any of it is read.
+// 37: Device-side packet scheduling and refresh history.
+// 36: Four-byte packet IDs, two-byte chunk numbers and six-byte TOIs.
+// 35: Wirehair V3 uses full-width base and bound words for Pc16 and Pc32 samplers.
 // ai: 34: the border on whole cells (2026-11-28): the rim and the marks' separator two modules, the marks 14, the border 16
 // ai: deep, a ring's side 2 B + 32 (the codec's: ringModules, the rings' plans and the marks' geometry from it).
 // ai: 33: versions to 96 again (2026-11-28): pictures 1600 and 1728 (pass 1's PACKED f32 form where float2's exchange
@@ -47,7 +50,7 @@ namespace lizard::plan {
 // ai: 19: the word's index and the clock (RS(n, 6), five unknown bytes; record word 30 the clock, word 6 the word's
 // ai: last 32 bits), the pilots apart from the blocks (PILOT a frame's four readings, then its shift; EP a vec4 a
 // ai: sub-channel; L in data-slot order, dims.lStride 159 a sub-channel), the block's CRC-64/LIZARD (REC 96 words).
-constexpr int TREE_VERSION = 34;
+constexpr int TREE_VERSION = 37;
 
 // ai: The nets' files (the library's paths, gen's index naming each one's blob): the classifier installed and its
 // ai: int8 twin, the proposer in float and int8, each code's learned LDPC stop by its checks (the 6/7's 640, the

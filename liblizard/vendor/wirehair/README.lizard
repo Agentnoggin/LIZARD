@@ -1,0 +1,10 @@
+Wirehair V3, https://github.com/catid/wirehair at v3.0.2
+f0f720d39da9c4684ff29067f7dc6a6924116e31
+BSD-3-Clause. See LICENSE and PATENTS.md.
+
+Vendored build files, headers and codec/v3. The sole codec change is an
+internal read-only accessor at the end of wh3_pencil_solver.cpp. It exports
+the encoder's private column permutation to LIZARD's GPU upload adapter.
+Recheck that layout and the packet sampler against CPU output on upgrades.
+The unused standalone benchmark target is omitted from the top-level CMake file.
+The C++ wrapper exposes a borrowed encoder handle for this adapter.

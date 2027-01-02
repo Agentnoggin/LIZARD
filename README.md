@@ -42,15 +42,23 @@ received archive into a folder, and the web receiver offers it as the `.tar` it 
 
 1. **Compress where it helps, then split.** A file that compresses well is first packed as a stream of zstd frames
    and sent as `<name>.zst`, its description saying so, which the receiving app unpacks; a receiver that does not
-   know it keeps the `.zst`, which any zstd tool reads; compression is the app's, not part of the code. The file is then split into source blocks of 16 MiB (a sender may choose a smaller power of two; the apps call them chunks).
-2. **Fountain-code each source block** (RaptorQ, RFC 6330). The encoder can produce as many 364-byte symbols as needed, and
-   any set as large as the source block rebuilds it, at most a symbol or two more, whichever symbols they are. A missed frame costs only time, and nothing
-   ever has to go back to the sender.
+   know it keeps the `.zst`, which any zstd tool reads; compression is the app's, not part of the code. The file is then split into power-of-two chunks from 1 KiB to 64 MiB.
+   The default is 64 MiB. Larger chunks reduce time spent receiving extra packets for chunks that
+   finish early. A 64 MiB recovery needs about 155 MiB per active solver, plus application storage.
+2. **Fountain-code each source block** with Wirehair V3 (v3.0.2, WHV3K002, seed 0). For a source block of K symbols of 364 bytes each,
+   the receiver usually needs just K distinct symbols. If those symbols carry too little independent information,
+   the receiver keeps collecting until it can rebuild the block. A missed frame costs only time, and nothing
+   ever has to go back to the sender. A full 64 MiB chunk has 184,366 source packets and
+   4,294,967,296 packet IDs shared by source and repair packets. A chunk of up to 364 bytes repeats its
+   zero-padded data for every ID. Both endpoints need the 32-bit packet layout. The session header uses
+   critical key 0 for the chunk exponent, which distinguishes Wirehair transfers from earlier RaptorQ builds.
 3. **Describe the file** in a session header (one CBOR map of its length, source block size, BLAKE3 root, name, where it
    was packed its compression and, if the sender gives one, the sender's name), sent in the same stream as the data, about one block in 190. The receiver hashes each
-   source block as it rebuilds it and checks the whole file against that root at the end.
-4. **Make blocks.** A block is a 12-byte id (which file, by a 48-bit number taken from its description, its TOI; which source block; which symbol), 364 bytes of
-   payload and a 64-bit CRC (CRC-64/LIZARD, from a BCH code: every error of up to 11 bits is caught).
+   source block as it rebuilds it. It combines the saved BLAKE3 chaining values in file order at
+   completion, without reading the file again.
+4. **Make blocks.** Each block has a 12-byte header, 364 bytes of payload and a 64-bit CRC (CRC-64/LIZARD, from a BCH code that catches every error of up to 11 bits).
+   The header stores the Wirehair packet ID in bytes 0–3, the chunk number in bytes 4–5 and the 48-bit
+   transfer object identifier (TOI) in bytes 6–11, all little-endian. Chunk 65,535 is reserved for control packets.
 5. **Add error correction.** Each block becomes one LDPC codeword. How much protection it gets depends on where it
    will sit in the spectrum:
 
@@ -361,7 +369,7 @@ grows with its frequency), which is turned back before decoding.
 | bit map, whitening | the fixed permutation and the scrambling of a codeword's bits | interleaver, scrambler |
 | registration | working out where each point of the code falls in the camera image | deskewing, geometric correction |
 | soft values | how confident the receiver is of each bit | log-likelihood ratios (LLRs) |
-| source block | a piece of the file, 16 MiB unless the sender chooses a smaller power of two, with its own fountain; a chunk in the apps | source block |
+| source block | a piece of the file, 64 MiB unless the sender chooses a smaller power of two, with its own fountain; a chunk in the apps | source block |
 | symbol | one 364-byte piece of a source block, made by its fountain, the payload of one block | encoding symbol |
 | TOI | the 48-bit number each block names its file by, hashed from the file's description less the sender's name, so the same file from any sender is one transfer and the same content under another name or compression another | transport object identifier |
 | fountain | an erasure code that rebuilds a source block from any set of symbols slightly larger than it | fountain (rateless) code |
@@ -440,18 +448,26 @@ Both decoders count a block only when every parity check holds and its CRC passe
 
 ### Sending
 
-A sender turns a file (packed first where that helps) into each frame's blocks: source blocks, the fountain's symbols
-and the session header. It then paints each frame:
+The CPU solves each Wirehair V3 chunk once, then uploads the rows if they fit the GPU. For continuous
+broadcasts, a shared [Slang scheduler](liblizard/gpu/slang/src/send_schedule.slang) chooses the chunks,
+shuffles packet IDs and control slots, and retains repeated slots on the device. The
+[Wirehair kernel](liblizard/gpu/slang/src/send_wh_blocks.slang) builds packets directly in the painter's
+input buffer. The host tracks progress and submits batches. The receiver runs Wirehair recovery on CPU workers.
+
+Native and web senders use the same shaders. WebGPU limits the row buffer to the smaller of 128 MiB and
+the device's binding and buffer limits. Files over the budget use CPU packet generation and can still use
+the GPU for painting.
+
+The painter processes each frame in four steps.
+
 - Encode each block with LDPC and spread its bits over its slots, with whitening and pilots.
 - Place them as QPSK on the picture's coefficients and take the inverse transform.
 - Clip to grey and resample onto whole pixels per module.
 - Paint the anchors over it and put the border round it.
 
-The C paints on the CPU: in a web worker, or on threads in the native senders. The GPU encoder paints the same
-symbol in WebGPU on the web page, and as the same kernels on Vulkan in the Android app and the desktop sender (Metal
-on macOS). The
-native senders paint about a second of frames ahead on the GPU and present them on a fixed schedule. A symbol from
-either painter decodes the same; the GPU's picture is within a grey level of the C's.
+The CPU painter runs in a web worker or on native threads. The GPU painter uses WebGPU in the browser, Vulkan on
+Android and desktop, and Metal on macOS. Native senders paint about a second of frames ahead and present them on
+a fixed schedule. Both painters produce symbols that decode the same way.
 
 ## Status
 
@@ -499,10 +515,10 @@ Released in 0.2.4 and 0.3.0:
 
 - **zstd out of the transfer** (0.2.4). A chunk's fountain carries the chunk's own bytes, so every block count follows
   from the file's length, and the manifest carries the chunks' hashes alone.
-- **RaptorQ as the fountain** (0.3.0). RFC 6330's code, one source block a chunk, in place of Wirehair: it decodes
-  from the chunk's own count of pieces or a piece or two more, with no rare long wait, and the header no longer
-  carries a seed. A file compressed before it enters LIZARD leaves the code and the transfer untouched. The error
-  correction (the LDPC codes, the fountain) and the transfer's layouts stay sealed into the format.
+- **RaptorQ as the fountain** (0.3.0). RFC 6330's code replaced Wirehair V2, with one source block per chunk.
+  It usually decodes from the chunk's own count of pieces, and the header no longer carries a seed. A file compressed
+  before it enters LIZARD leaves the code and the transfer untouched. The error correction (the LDPC codes,
+  the fountain) and the transfer's layouts stay sealed into the format.
 - **A 40-bit block id** (0.3.0): 16 bits of chunk and RaptorQ's whole 24-bit piece number, for one byte of every block. A
   chunk's pieces repeat only once a receiver has missed 99.8% of them (86% before), two senders of one file seldom
   send the same pieces, and a file may reach 1 TiB. The format carries no version number before 1.0.
@@ -607,7 +623,7 @@ CMake 3.28 and emsdk 6.0.9.
 
 ```
 source <emsdk>/emsdk_env.sh
-liblizard/build.sh             # liblizard/bindings/wasm/dist/lizard.mjs and lizard.wasm: the codec, the transfer, RaptorQ and zstd
+liblizard/build.sh             # liblizard/bindings/wasm/dist/lizard.mjs and lizard.wasm: the codec, the transfer, Wirehair V3 and zstd
 liblizard/build.sh mvp         # the same module as WebAssembly 1.0 (lizard-mvp.*), the library's fallback without SIMD
 ```
 

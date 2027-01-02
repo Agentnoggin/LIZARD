@@ -5,7 +5,7 @@
  * ai:      its path is given;
  * ai:   3. the test stream in every ring, one code and two, painted and read back: every block verified, every frame the
  * ai:      test stream's, none bad; then one payload byte wrong: one bad;
- * ai:   4. a file (LIZ_TEST_MB, 36 by default: three source blocks of 16 MiB, the last short) through two codes in a 2:1 frame (each half found by
+ * ai:   4. a file (LIZ_TEST_MB, 70 by default, a 64 MiB chunk and a short tail) through two codes in a 2:1 frame (each half found by
  * ai:      liz_layout_rects) into a memory store, and through one code into a directory store: whole, its root the
  * ai:      sender's, its bytes the file's.
  * ai: Usage: lizard_roundtrip [pick table] [store dir]. Exit 1 on any failure.
@@ -223,7 +223,7 @@ static void file(liz_decoder *d, int codes, const char *dir, size_t bytes, int f
   int frames = 0, lost = 0;
   liz_progress p = {0};
   /* ai: at most three cycles of the schedule's frames once the cycle is known: every source block made, behind liz_tx_new (the
-   * ai: frames before carry the session header and the source blocks made so far) */
+   * ai: frames before carry the session header alone) */
   int cap = 1 << 20;
   for (; frames < cap && rx && !p.done; frames++) {
     if (!info.cycle) {
@@ -344,7 +344,7 @@ int main(int argc, char **argv) {
   if (!d) return 1;
   test_stream(d);
   const char *mb = getenv("LIZ_TEST_MB");
-  const size_t bytes = (size_t)((mb ? atof(mb) : 36.0) * 1000000);
+  const size_t bytes = (size_t)((mb ? atof(mb) : 70.0) * 1000000);
   file(d, 2, NULL, bytes, 0);
   file(d, 1, NULL, 4096, LIZ_TX_ZSTD);
   if (argc > 2) file(d, 1, argv[2], bytes / 3, 0);

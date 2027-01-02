@@ -5,7 +5,7 @@
 // ai:      delay is past 1 and the seq no multiple of it, a held block the frame before's id at its place, a new one an
 // ai:      id never painted before; the new ids asked equal to the new places (none asked where there are none); the
 // ai:      frames holding each rate the rule's count; the ids past 2^32, as a bare block id (the SBN and ESI of the
-// ai:      96-bit block id) is 40 bits;
+// ai:      96-bit block id) is 48 bits;
 // ai:   2. the same run cut in batches of 5 (the GPU encoder's "frames"): the same ids as one run;
 // ai:   3. every delay 1: each frame's ids the test stream's run from its base;
 // ai:   4. setFormat and reset forget the frame before; a frame of another size than the one before is new throughout; a
@@ -28,7 +28,7 @@ function runOf(every, codes, seq0, n, cut = n) {
   const r = new Refresh();
   r.setEvery(every); r.places = placesOf(r.every); r.reset();
   const T = V * codes, frames = [];
-  let next = 2 ** 39 + 1000;   // ai: 40-bit bare ids (src/xfer.h: the block id's SBN and ESI), past what 32 bits hold
+  let next = 2 ** 47 + 1000;   // ai: 48-bit bare ids (src/xfer.h: the block id's SBN and ESI), past what 32 bits hold
   for (let b = 0; b < n; b += cut) for (let f = b; f < Math.min(n, b + cut); f++) {
     let asked = null;
     const got = r.next(seq0 + f, T, (m) => { asked = m; return Float64Array.from({ length: m }, () => next++); });

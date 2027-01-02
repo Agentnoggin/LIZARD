@@ -1,15 +1,15 @@
 // The transfer's exports in the wasm (src/xfer.h, src/wasm.c): BLAKE3 against the official test
-// vectors, then files of 41 source blocks, 3, 1 and a block, random and prose, end to end through the exports and RaptorQ (in
+// vectors, then files of 41 source blocks, 3, 1 and a block, random and prose, end to end through the exports and Wirehair V3 (in
 // the same module, sim/fountain.mjs): the session header written and read back, each source block's source symbols its own
 // bytes, its decoder made from the header alone and fed repair symbols only, each recovered source block's chaining value
 // made and the values combined into the root (a one-source-block file checked against it at once), a corrupted source
-// block, a wrong chaining value, another transfer's root and a header with a reserved byte set caught; the key rule
+// block, a wrong chaining value and another transfer's root caught; the key rule
 // (unsigned keys critical, negative ones elective). Also the block size the layout assumes, and what hashing and the
 // pack's zstd cost here. About 5 s.
 //   node test/xfer_wasm.mjs [path/to/ob.mjs]      default build/ob.mjs
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { init as initRq, Encoder, Decoder } from "../sim/fountain.mjs";
+import { init as initFountain, Encoder, Decoder } from "../sim/fountain.mjs";
 import { init as initZstd, compress, decompress } from "../sim/zstd.mjs";
 // ai: two descriptions the same file (src/xfer.h xfer_same_file, through the wasm's _xfer_same_file_of)
 const sameFile = (M, a, b) => {
@@ -21,7 +21,7 @@ const sameFile = (M, a, b) => {
 };
 
 const M = await (await import(resolve(process.argv[2] ?? "build/ob.mjs"))).default();
-await initRq(); await initZstd();
+await initFountain(M); await initZstd();
 let checks = 0, fails = 0;
 const check = (ok, what) => { checks++; if (!ok) { fails++; console.log("FAIL", what); } };
 const hex = (a) => Buffer.from(a).toString("hex");
@@ -30,21 +30,29 @@ const take = (p, n) => M.HEAPU8.slice(p, p + n);
 
 const L = new Int32Array(14);
 { const p = M._malloc(4 * 14); M._xfer_layout(p); L.set(new Int32Array(M.HEAPU8.buffer, p, 14)); M._free(p); }
-const [ID_BYTES, PAYLOAD, SYM_BITS, SBN_BITS, CONTROL, NAME_MAX, , , MAX_SOURCE_BLOCKS, HASH, TOI_BITS, ID_TOI, DESC_LONGEST, DESC_MAX] = L;
-check(ID_BYTES === 12 && PAYLOAD === 364 && SYM_BITS === 24 && SBN_BITS === 16 && CONTROL === 0xffff && NAME_MAX === 255 &&
-  MAX_SOURCE_BLOCKS === 0xffff && HASH === 1 && TOI_BITS === 48 && ID_TOI === 5 && DESC_LONGEST === 364 && DESC_MAX === 364, "layout");
+const [ID_BYTES, PAYLOAD, SYM_BITS, SBN_BITS, CONTROL, NAME_MAX, MIN_LOG2, MAX_LOG2, MAX_SOURCE_BLOCKS, HASH, TOI_BITS, ID_TOI, DESC_LONGEST, DESC_MAX] = L;
+check(ID_BYTES === 12 && PAYLOAD === 364 && SYM_BITS === 32 && SBN_BITS === 16 && CONTROL === 0xffff && NAME_MAX === 255 &&
+  MIN_LOG2 === 10 && MAX_LOG2 === 26 && MAX_SOURCE_BLOCKS === 0xffff && HASH === 1 && TOI_BITS === 48 && ID_TOI === 6 && DESC_LONGEST === 364 && DESC_MAX === 364, "layout");
 // ai: a name past 255 bytes cut in its stem, its extension kept (src/xfer.h xfer_name_cut)
 { const nm = new TextEncoder().encode("n".repeat(296) + ".txt"), pn = put(nm), po = M._malloc(NAME_MAX), n = M._xfer_name_cut_of(pn, nm.length, po), got = new TextDecoder().decode(take(po, n));
   check(n === 255 && got === "n".repeat(251) + ".txt", "a 300-byte name cut in its stem, .txt kept"); [pn, po].forEach((q) => M._free(q)); }
 // ai: a file's TOI its description's (src/xfer.h xfer_toi_of, over the map's bytes): the C test's vector
-{ const d = Uint8Array.from([0xa3, 0x03, 0x18, 0x18, 0x04, 0x19, 0x03, 0xe8, 0x05, 0x58, 0x20, ...Array.from({ length: 32 }, (_, i) => i)]), pd = M._malloc(d.length); M.HEAPU8.set(d, pd);
-  check(M._xfer_toi_of_wasm(pd, d.length) === 0x6aca9e98f8ec, "the TOI's vector: root 00..1f, 1000 bytes, k 24, no name is 6aca9e98f8ec"); M._free(pd); }
+{ const d = Uint8Array.from([0xa3, 0x00, 0x18, 0x18, 0x04, 0x19, 0x03, 0xe8, 0x05, 0x58, 0x20, ...Array.from({ length: 32 }, (_, i) => i)]), pd = M._malloc(d.length); M.HEAPU8.set(d, pd);
+  check(M._xfer_toi_of_wasm(pd, d.length) === 0x1da3675c3793, "the TOI's vector: root 00..1f, 1000 bytes, k 24, no name is 1da3675c3793"); M._free(pd); }
 check(M._lizard_setup(512, 128, 0) === ID_BYTES + PAYLOAD, "a LIZARD block is the id and the payload");
-const ID_HEADER = 0xffff * 2 ** 24;
-check(M._xfer_id_of(3, 7) === 3 * 2 ** 24 + 7 && M._xfer_id_of(65534, 2 ** 24 - 1) === 0xfffeffffff && M._xfer_kind_of(ID_HEADER) === 1 && M._xfer_kind_of(ID_HEADER + 1) === -1 &&
-      M._xfer_kind_of(ID_HEADER + 4683) === -1 && M._xfer_kind_of(5) === 0, "ids (every control id but the header's reserved)");
+const ID_HEADER = 0xffff * 2 ** 32;
+check(M._xfer_id_of(3, 7) === 3 * 2 ** 32 + 7 && M._xfer_id_of(65534, 2 ** 32 - 1) === 0xfffeffffffff && M._xfer_kind_of(ID_HEADER) === 1 && M._xfer_kind_of(ID_HEADER + 1) === -1 &&
+      M._xfer_kind_of(2 ** 48 - 1) === -1 && M._xfer_kind_of(2 ** 48) === -1 && M._xfer_kind_of(5) === 0, "ids (every control id but the header's reserved)");
 
 const b3 = (bytes) => { const p = put(bytes), o = M._malloc(32); M._xfer_b3_hash(p, bytes.length, o); const h = take(o, 32); M._free(p); M._free(o); return h; };
+{
+  const id = 0x9a12bc345678, out = M._malloc(32);
+  M._stream_fill_of(id, out, 32);
+  const expected = b3(Uint8Array.of(0x78, 0x56, 0x34, 0xbc, 0x12, 0x9a));
+  check(hex(take(out, 32)) === hex(expected) && M._stream_matches_of(id, out, 32) === 1 &&
+    M._stream_matches_of(id - 2 ** 47, out, 32) === 0, "stream uses all six ID bytes");
+  M._free(out);
+}
 const cvsOf = (file, log2) => {
   const C = 2 ** log2, n = Math.ceil(file.length / C), out = new Uint8Array(32 * n), o = M._malloc(32);
   for (let i = 0; i < n; i++) {
@@ -57,8 +65,9 @@ const cvsOf = (file, log2) => {
 };
 const rootOf = (cvs) => { const p = put(cvs), o = M._malloc(32); check(M._xfer_root(p, cvs.length / 32, o) === 0, "root"); const r = take(o, 32); M._free(p); M._free(o); return r; };
 
-// The source block size a sender picks (xfer_sb_log2_for): 16 MiB, to a file of 65,535 source blocks (about 1 TiB).
-check(M._xfer_sb_log2_of(0) === 24 && M._xfer_sb_log2_of(65535 * 2 ** 22 + 1) === 24 && M._xfer_sb_log2_of(65535 * 2 ** 24) === 24 && M._xfer_sb_log2_of(65535 * 2 ** 24 + 1) === -1, "the source block size by length");
+// File length and source-block count are separate limits at the new default.
+check(M._xfer_sb_log2_of(0) === 26 && M._xfer_sb_log2_of(65535 * 2 ** 24 + 1) === 26 &&
+  M._xfer_sb_log2_of(2 ** 40 - 1) === 26 && M._xfer_sb_log2_of(2 ** 40) === -1, "default size and 40-bit limit");
 
 // The official vectors: whole, as the root subtree, and split at 2^10 .. 2^17.
 const vec = JSON.parse(readFileSync(new URL("../vendor/blake3/test_vectors/test_vectors.json", import.meta.url), "utf8"));
@@ -131,13 +140,13 @@ function transfer(label, file, log2, name) {
   for (let i = 0; i < sourceBlocks; i++) {
     const bytes = lenOf(i), blocks = Math.ceil(bytes / PAYLOAD);
     const plain = file.subarray(i * C, i * C + bytes);
-    // The source symbols are the source block's own bytes, the last zero padded (RFC 6330's systematic property); the decoder
+    // The source symbols are the source block's own bytes, the last zero padded; the decoder
     // made from the header alone (the source block's length), fed repair symbols only (ids from the source count up), so it
     // can only come back by solving; a source block of one block too.
     const e = new Encoder(plain, PAYLOAD), d = new Decoder(bytes, PAYLOAD);
     const padded = new Uint8Array(blocks * PAYLOAD); padded.set(plain);
     let same = true;
-    for (let k = 0; k < blocks && same; k++) same = hex(e.block(k)) === hex(padded.subarray(k * PAYLOAD, (k + 1) * PAYLOAD));
+    for (let k = 0; k < blocks && same; k++) same = Buffer.compare(e.block(k), padded.subarray(k * PAYLOAD, (k + 1) * PAYLOAD)) === 0;
     check(same, `${label}: source block ${i}'s source symbols are its bytes`);
     let id = blocks, done = false;
     while (!done && id < blocks * 2 + 20) done = d.add(id, e.block(id++));
@@ -168,12 +177,13 @@ function transfer(label, file, log2, name) {
   [pr, pn, ph, sc, rr, rn, list, hp].forEach((p) => M._free(p));
   console.log(`${label}: ${length} B in ${sourceBlocks} source block${sourceBlocks > 1 ? "s" : ""} of 2^${log2}, every source block solved from repair symbols (the most past K: ${past})`);
 }
+transfer("64 MiB and a short tail", rand(2 ** 26 + 12345), 26, "wide.bin");
 transfer("3 source blocks", rand(2 * 2 ** 20 + 304000), 20, "IMG_2041.jpg");
 transfer("1 source block", rand(700001), 20, "notes.txt");
 transfer("41 source blocks", rand(40 * 1024 + 100), 10, "");
 transfer("3 source blocks, prose", prose(2 * 2 ** 20 + 304000), 20, "notes.txt");
 transfer("1 source block, prose", prose(700001), 20, "notes.txt");
-transfer("1 block", rand(400), 20, "tiny.bin");
+transfer("1 block", rand(PAYLOAD), 20, "tiny.bin");
 transfer("1 source block of 2 blocks", rand(PAYLOAD + 1), 20, "two.bin");
 transfer("a last source block of one block", rand(2 ** 16 + 100), 16, "end.bin");
 

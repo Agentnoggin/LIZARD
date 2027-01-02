@@ -3,7 +3,7 @@
 // as their descriptions, read back, each source block's chaining value made and the values combined into the root, with a
 // corrupted source block, a wrong chaining value, another transfer's root and descriptions that are not one; the key rule
 // (unsigned keys critical, negative ones elective) (no fountain in this test: the wasm test exercises
-// RaptorQ, liblizard/test/rq_test.c its C). From liblizard/ on x86-64, about 3 s (one
+// Wirehair V3, liblizard/test/fountain_test.cpp its C). From liblizard/ on x86-64, about 3 s (one
 // line; the AVX2 kernel where the CPU has it; -DBLAKE3_NO_AVX2 for the SSE4.1 one, -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2
 // for the portable code):
 //   gcc -O2 -g -Wall -Wextra -fsanitize=address,undefined -Isrc -Ivendor/blake3 -DBLAKE3_NO_SSE2 -DBLAKE3_NO_AVX512
@@ -111,41 +111,55 @@ static xfer_toi_t toi_of_header(const xfer_header_t *h) {
 }
 static void ids(void) {
   CHECK(xfer_id(0, 5) == 5, "source block 0's ids are its symbols' ESIs");
-  CHECK(xfer_id(1, 0) == 1u << 24, "source block 1 starts at 2^24");
-  CHECK(xfer_id(65534, (1u << 24) - 1) == 0xfffeffffffull, "last data id");
-  CHECK(XFER_ID_HEADER == 0xffff000000ull, "the session header's id");
-  CHECK(xfer_id_kind(0xfffeffffffull) == XFER_KIND_DATA && xfer_id_kind(XFER_ID_HEADER) == XFER_KIND_HEADER, "kinds");
-  CHECK(xfer_id_kind(XFER_ID_HEADER + 1) == XFER_KIND_RESERVED && xfer_id_kind(0xffffffffffull) == XFER_KIND_RESERVED, "every other control id reserved");
-  CHECK(xfer_id_sbn(xfer_id(54321, 7654321)) == 54321 && xfer_id_esi(xfer_id(54321, 7654321)) == 7654321, "fields");
+  CHECK(xfer_id(1, 0) == 1ull << 32, "source block 1 starts at 2^32");
+  CHECK(xfer_id(65534, UINT32_MAX) == 0xfffeffffffffull, "last data id");
+  CHECK(XFER_ID_HEADER == 0xffff00000000ull, "the session header's id");
+  CHECK(xfer_id_kind(0xfffeffffffffull) == XFER_KIND_DATA && xfer_id_kind(XFER_ID_HEADER) == XFER_KIND_HEADER, "kinds");
+  CHECK(xfer_id_kind(XFER_ID_HEADER + 1) == XFER_KIND_RESERVED && xfer_id_kind(0xffffffffffffull) == XFER_KIND_RESERVED, "every other control id reserved");
   {
-    // ai: the bare id in bytes 0 to 4, the TOI in 5 to 10, both little-endian, byte 11 written 0 (2026-11-21)
-    uint8_t b[XFER_BLOCK];
+    const uint8_t wire[] = {0x78, 0x56, 0x34, 0xbc, 0x12, 0x9a, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe};
+    uint8_t b[XFER_BLOCK], expected[XFER_CV];
     memset(b, 0xaa, sizeof b);
-    xfer_id_put(b, 0x9a12345678ull);
+    xfer_id_put(b, 0x9a12bc345678ull);
     xfer_toi_put(b, 0xfedcba987654ull);
-    CHECK(b[0] == 0x78 && b[3] == 0x12 && b[4] == 0x9a && b[5] == 0x54 && b[10] == 0xfe && b[11] == 0 && b[12] == 0xaa &&
-          xfer_id_get(b) == 0x9a12345678ull && xfer_toi_get(b) == 0xfedcba987654ull, "the bare id in bytes 0 to 4, the TOI in 5 to 10, byte 11 zeroed");
+    CHECK(!memcmp(b, wire, sizeof wire) && b[12] == 0xaa &&
+          xfer_id_get(b) == 0x9a12bc345678ull && xfer_toi_get(b) == 0xfedcba987654ull, "12-byte little-endian packet header");
     const xfer_id_t t = xfer_id_get(b);
-    CHECK(xfer_id_sbn(t) == 0x9a12 && xfer_id_esi(t) == 0x345678, "the fields apart");
+    CHECK(xfer_id_sbn(t) == 0x9a12 && xfer_id_esi(t) == 0xbc345678u, "the fields apart");
     xfer_toi_put(b, XFER_TOI_MASK);
-    CHECK(xfer_toi_get(b) == XFER_TOI_MASK && xfer_id_get(b) == 0x9a12345678ull, "the widest TOI beside the id");
+    CHECK(xfer_toi_get(b) == XFER_TOI_MASK && xfer_id_get(b) == t, "the widest TOI beside the id");
+    xfer_b3_hash(wire, 6, expected);
+    stream_fill(t, b, XFER_PAYLOAD);
+    CHECK(!memcmp(b, expected, sizeof expected) && stream_matches(t, b, XFER_PAYLOAD) &&
+          !stream_matches(t ^ (1ull << 47), b, XFER_PAYLOAD), "test stream uses all six ID bytes");
   }
-  CHECK(xfer_source_blocks(65535ull << 24, 24) == 65535 && !xfer_source_blocks((65535ull << 24) + 1, 24), "the largest file");
-  CHECK(!xfer_source_blocks(1, 9) && !xfer_source_blocks(1, 25), "source block size range");
+  CHECK(xfer_source_blocks(65535ull << 24, 24) == 65535 && !xfer_source_blocks((65535ull << 24) + 1, 24), "the largest file with 16 MiB chunks");
+  CHECK(!xfer_source_blocks(1, 9) && !xfer_source_blocks(1, 27), "source block size range");
   xfer_header_t h;
   CHECK(xfer_header_init(&h, (65535ull << 24) + 1, 24) && !xfer_header_init(&h, 0, 10) && h.source_blocks == 0, "init limits");
   CHECK(xfer_symbols(0) == 0 && xfer_symbols(1) == 1 && xfer_symbols(XFER_PAYLOAD) == 1 && xfer_symbols(XFER_PAYLOAD + 1) == 2, "symbols of a source block's bytes");
-  // ai: the source block size a sender picks: 16 MiB, while the id holds the source blocks (16,383 of 16 MiB)
-  CHECK(xfer_sb_log2_for(0) == 24 && xfer_sb_log2_for(1) == 24 && xfer_sb_log2_for(65535ull << 22) == 24 &&
-        xfer_sb_log2_for((65535ull << 22) + 1) == 24 && xfer_sb_log2_for(65535ull << 24) == 24 && xfer_sb_log2_for((65535ull << 24) + 1) == -1,
-        "the source block size by length");
-  CHECK(XFER_K_COMPRESSION == -1 && XFER_K_LOG2 == 3 && XFER_K_LENGTH == 4 &&
+  CHECK(xfer_symbols(1u << 24) == 46092 && xfer_symbols(1u << 25) == 92183 &&
+        xfer_symbols(1u << 26) == 184366, "full chunk packet counts");
+  const uint64_t limit = 1ull << 40;
+  CHECK(xfer_sb_log2_for(0) == 26 && xfer_sb_log2_for(1) == 26 && xfer_sb_log2_for(limit - 1) == 26 &&
+        xfer_sb_log2_for(limit) == -1 && xfer_sb_log2_for(UINT64_MAX) == -1, "default chunks and maximum file length");
+  for (int k = 10; k <= 26; ++k) {
+    const uint64_t n = k <= 24 ? 65535ull << k : limit - 1;
+    CHECK(!xfer_header_init(&h, n, k) && h.source_blocks == (k <= 24 ? 65535u : 1u << (40 - k)), "maximum chunk count at k=%d", k);
+    uint8_t buf[XFER_DESC_MAX];
+    xfer_header_t parsed;
+    const int len = xfer_desc_write(&h, buf);
+    CHECK(len > 0 && !xfer_desc_read(buf, (size_t)len, 0, &parsed, NULL) &&
+          parsed.sb_log2 == k && parsed.length == n && parsed.source_blocks == h.source_blocks, "description at k=%d", k);
+    CHECK(xfer_header_init(&h, n + 1, k) != 0, "file above the limit at k=%d", k);
+  }
+  CHECK(XFER_K_COMPRESSION == -1 && XFER_K_LOG2 == 0 && XFER_K_LENGTH == 4 &&
         XFER_K_ROOT == 5 && XFER_K_NAME == 6 && XFER_DESC_MAX == 364 && XFER_COMP_ZSTD == 1 &&
         XFER_K_SENDER == -2 && XFER_SENDER_MAX == 255 && XFER_NAMES_MAX == 307 && XFER_DESC_LONGEST == 364 && XFER_NAME_MAX == 255 &&
         XFER_EXT_MAX == 32,
         "the description's CBOR keys, its 364 bytes, its longest 364 (the two names 307 bytes together)");
-  CHECK(XFER_ID_BYTES == 12 && XFER_ID_BARE_BYTES == 5 && XFER_ID_TOI == 5 && XFER_TOI_BYTES == 6 && XFER_ID_SPARE == 11 && XFER_TOI_BITS == 48,
-        "the id: 40 bits bare, then the 48-bit TOI and a reserved byte");
+  CHECK(XFER_ID_BYTES == 12 && XFER_ID_BARE_BYTES == 6 && XFER_ID_TOI == 6 && XFER_TOI_BYTES == 6 &&
+        XFER_ESI_BITS == 32 && XFER_SBN_BITS == 16 && XFER_TOI_BITS == 48, "32-bit packet ID, 16-bit chunk and 48-bit TOI");
   {
     // ai: a file's TOI its description's (xfer_toi_of over the map's bytes): every field moving it, the name and the
     // ai: compression as the root, length and source block size do
@@ -167,7 +181,7 @@ static void ids(void) {
     const xfer_toi_t t6 = toi_of_header(&v);
     CHECK(t0 && t0 <= XFER_TOI_MASK && t0 == toi_of_header(&h) && t1 != t0 && t2 != t0 && t3 != t0 && t4 != t0 && t5 != t0 &&
           t5 != t4 && t6 != t0, "a TOI its description's: the root, length, k, name and compression each moving it");
-    CHECK(t0 == 0x6aca9e98f8ecull, "the TOI's vector: root 00..1f, 1000 bytes, k 24, no name (a3 03 18 18 04 19 03 e8 05 58 20 00..1f) is 6aca9e98f8ec (%012llx)", (unsigned long long)t0);
+    CHECK(t0 == 0x1da3675c3793ull, "the TOI's vector: root 00..1f, 1000 bytes, k 24, no name (a3 00 18 18 04 19 03 e8 05 58 20 00..1f) is 1da3675c3793 (%012llx)", (unsigned long long)t0);
   }
 
 }
@@ -179,6 +193,10 @@ static void ids(void) {
 // ai: unsigned integer, a byte or text string, or raw bytes; wide forces an eight-byte head (a form the senders never
 // ai: write, which a receiver reads all the same)
 typedef struct { int64_t key; int mt; uint64_t v; const uint8_t *s; size_t sl; int wide; } kv_t;
+static int pair_index(const kv_t *v, int np, int64_t key) {
+  for (int i = 0; i < np; ++i) if (v[i].key == key) return i;
+  return -1;
+}
 static size_t tb_head(uint8_t *o, int mt, uint64_t v, int wide) {
   if (!wide && v < 24) { o[0] = (uint8_t)(mt << 5 | v); return 1; }
   const int w = wide ? 8 : v <= 0xff ? 1 : v <= 0xffff ? 2 : v <= 0xffffffffu ? 4 : 8;
@@ -200,7 +218,7 @@ static size_t tb_map(uint8_t *o, const kv_t *kv, int n) {
 static int tb_pairs(kv_t *kv, const xfer_header_t *h, xfer_toi_t toi) {
   int n = 0;
   (void)toi;   // ai: a file map states no TOI since 2026-11-22 (derived from the map, xfer_toi_of)
-  kv[n++] = (kv_t){ 3, 0, h->sb_log2, NULL, 0, 0 };
+  kv[n++] = (kv_t){ 0, 0, h->sb_log2, NULL, 0, 0 };
   kv[n++] = (kv_t){ 4, 0, h->length, NULL, 0, 0 };
   kv[n++] = (kv_t){ 5, 2, 0, h->root, XFER_CV, 0 };
   if (h->name_len) kv[n++] = (kv_t){ 6, 3, 0, h->name, h->name_len, 0 };
@@ -298,15 +316,17 @@ static int transfer(const char *label, uint64_t len, int log2, const char *name)
     uint8_t b[XFER_DESC_LONGEST + 64];
     const int np = tb_pairs(kv, &tx, toi);
     // ai: pick the value of key k in v (the copy), or -1
-    #define AT(k) ({ int _i = -1; for (int _j = 0; _j < np; _j++) if (v[_j].key == (k)) _i = _j; _i; })
+    #define AT(k) pair_index(v, np, (k))
     #define TRY(cond, what) do { const size_t bn = tb_map(b, v, nv); const int got_ = xfer_desc_read(b, bn, 0, &rx, NULL) ? -1 : (int)bn; CHECK(cond, "%s: %s", label, what); } while (0)
     int nv;
-    memcpy(v, kv, sizeof kv); nv = np; v[AT(3)].v = 25; TRY(got_ < 0, "32 MiB source blocks refused");
-    memcpy(v, kv, sizeof kv); nv = np; v[AT(3)].v = 9; TRY(got_ < 0, "512-byte source blocks refused");
+    memcpy(v, kv, sizeof kv); nv = np; v[AT(0)].key = 3; TRY(got_ < 0, "legacy fountain descriptor refused");
+    memcpy(v, kv, sizeof kv); nv = np; v[nv++] = (kv_t){ 3, 0, tx.sb_log2, NULL, 0, 0 }; TRY(got_ < 0, "mixed fountain descriptor refused");
+    memcpy(v, kv, sizeof kv); nv = np; v[AT(0)].v = 27; TRY(got_ < 0, "128 MiB source blocks refused");
+    memcpy(v, kv, sizeof kv); nv = np; v[AT(0)].v = 9; TRY(got_ < 0, "512-byte source blocks refused");
     memcpy(v, kv, sizeof kv); nv = np; v[AT(4)].v = 1ull << 40; TRY(got_ < 0, "a length of 2^40 refused");
     memcpy(v, kv, sizeof kv); nv = np; v[AT(5)].sl = 31; TRY(got_ < 0, "a root of 31 bytes refused");
     memcpy(v, kv, sizeof kv); nv = np; v[nv++] = (kv_t){ 1, 0, toi, NULL, 0, 0 }; TRY(got_ == (int)bn && rx.critical, "key 1 (the TOI until 2026-11-22): unknown, critical");
-    memcpy(v, kv, sizeof kv); nv = np; v[AT(3)].wide = 1; v[AT(4)].wide = 1; TRY(got_ == (int)bn && xfer_same_file(&rx, &tx), "eight-byte heads read the same");
+    memcpy(v, kv, sizeof kv); nv = np; v[AT(0)].wide = 1; v[AT(4)].wide = 1; TRY(got_ == (int)bn && xfer_same_file(&rx, &tx), "eight-byte heads read the same");
     // ai: the key rule (RFC 9581's): an unknown negative key elective, skipped; an unknown unsigned one critical
     memcpy(v, kv, sizeof kv); nv = np; v[nv++] = (kv_t){ -5, 0, 7, NULL, 0, 0 }; TRY(got_ == (int)bn && xfer_same_file(&rx, &tx) && !rx.critical, "an unknown elective key skipped");
     memcpy(v, kv, sizeof kv); nv = np; v[nv++] = (kv_t){ -1, 0, 7, NULL, 0, 0 }; TRY(got_ == (int)bn && !rx.critical && rx.compression == 7, "a compression this build does not know (7): elective, read as it is, the file presented");
@@ -316,7 +336,7 @@ static int transfer(const char *label, uint64_t len, int log2, const char *name)
     memcpy(v, kv, sizeof kv); nv = np; v[nv++] = (kv_t){ -1, 0, 1, NULL, 0, 0 }; TRY(got_ == (int)bn && rx.compression == XFER_COMP_ZSTD && !rx.critical, "the zstd compression read");
     memcpy(v, kv, sizeof kv); nv = np; v[nv++] = (kv_t){ -1, 0, 300, NULL, 0, 0 }; TRY(got_ == (int)bn && rx.compression == 255 && !rx.critical, "a compression past a byte read as 255, unknown");
     memcpy(v, kv, sizeof kv); nv = np; v[nv++] = (kv_t){ -1, 3, 0, (const uint8_t *)"zstd", 4, 0 }; TRY(got_ < 0, "a compression not an unsigned integer refused (the schema's cut)");
-    memcpy(v, kv, sizeof kv); nv = np; v[nv++] = (kv_t){ 3, 0, tx.sb_log2, NULL, 0, 0 }; TRY(got_ < 0, "a key twice refused");
+    memcpy(v, kv, sizeof kv); nv = np; v[nv++] = (kv_t){ 0, 0, tx.sb_log2, NULL, 0, 0 }; TRY(got_ < 0, "a key twice refused");
     memcpy(v, kv, sizeof kv); nv = np; v[nv++] = (kv_t){ -9, -1, 0, (const uint8_t *)"\xc1\x01", 2, 0 }; TRY(got_ < 0, "a tag refused");
     memcpy(v, kv, sizeof kv); nv = np; v[nv++] = (kv_t){ -9, -1, 0, (const uint8_t *)"\xf9\x3c\x00", 3, 0 }; TRY(got_ < 0, "a float refused");
     memcpy(v, kv, sizeof kv); nv = np; v[nv++] = (kv_t){ -9, -1, 0, (const uint8_t *)"\x5f\x41\x00\xff", 4, 0 }; TRY(got_ < 0, "an indefinite length refused");
@@ -347,7 +367,7 @@ static void session(void) {
   CHECK(!xfer_header_init(&h, 5000, 24), "session: init");
   fill(h.root, XFER_CV);
   const int dn = xfer_desc_write(&h, desc);
-  CHECK(dn > 0 && desc[0] == 0xa3, "session: a description of %d bytes, the file's map {3, 4, 5}", dn);
+  CHECK(dn > 0 && desc[0] == 0xa3, "session: a description of %d bytes, the file's map {0, 4, 5}", dn);
   CHECK(!xfer_session_write(p, desc, (size_t)dn) && !xfer_session_parse(p, &r) && r.at == 0 && r.len == (size_t)dn && !memcmp(p, desc, (size_t)dn) && !p[dn],
         "session: written and read back, zeros after");
   memcpy(save, p, XFER_PAYLOAD);
@@ -391,7 +411,7 @@ static void description(void) {
         "description: empty, not a map: refused");
   {
     const int n = desc_of(d, 10240, "a", 0, &h[3]);
-    memcpy(bad, d, (size_t)n); bad[0]++; bad[n] = 0x03; bad[n + 1] = 0x0a;   // ai: k twice
+    memcpy(bad, d, (size_t)n); bad[0]++; bad[n] = 0x00; bad[n + 1] = 0x0a;   // ai: k twice
     CHECK(xfer_desc_read(bad, (size_t)n + 2, 0, &got, NULL) < 0, "description: a key twice refused");
     // ai: an unknown critical key (2, 7, 1, 11) flagged; an unknown elective one (-11) skipped; the old files' array (key 1) critical
     const uint8_t keys[] = { 0x02, 0x07, 0x01, 0x0b };

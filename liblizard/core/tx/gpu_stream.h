@@ -1,16 +1,7 @@
-// ai: The sender's blocks made on the GPU (2026-11-16): the CPU prepares, the GPU streams. The transfer's workers solve
-// ai: a file's source blocks on the CPU's cores as ever (xfer_tx.h makeOnCpu, a source block a core) and hand each source block's L
-// ai: intermediate symbols here (put), its encoder let go after, so nothing is held twice; the worker writes them into
-// ai: SYM itself (a source block's symbols 384 B apart, the 364 zero padded: a little over 1.05 times the file): in place where the device shares the system's
-// ai: memory, else through a slot and a copy on the device's second queue, beside the painting;
-// ai: each frame's blocks are
-// ai: then made on the device from their ids alone (blocks: gpu/slang/src/send_rq_blocks.slang, the tuple of RFC 6330 5.3.5.4
-// ai: made there, the XOR of its intermediate symbols written into the painter's BLOCKS in the encode's own submission),
-// ai: or read back for the CPU's painters (host). The host hands over 8 bytes a block.
-// ai: Why the split: the solve is a chain (2,121 peel levels and 104,741 Gauss-Jordan steps in order at 16 MiB), which
-// ai: the cores make as fast or faster than the GPU on every device measured, once, at the start; the blocks, every
-// ai: frame, are independent XORs the GPU takes off the CPU (the S26 sending two codes of 1,024 sub-channels at 60:
-// ai: 1.85 to 0.57 core-ms a frame). STATUS "RaptorQ's encoder on the GPU in the sender" (a GPU solve built, measured and taken out).
+// CPU workers solve each source block once and upload its Wirehair V3 rows at 384-byte stride.
+// Shared-memory devices receive the rows directly, discrete devices through staging slots.
+// send_wh_blocks.slang samples and XORs the rows for each ID, writing directly to the painter's
+// BLOCKS or returning payloads for the CPU painter. Continuous sends keep the IDs on the device.
 // ai: Memory: the file's symbols must fit one buffer and a share of the device's memory (a quarter where the device
 // ai: shares the system's, a half on a discrete one; create says why not), else the CPU's path (its spill past RAM).
 // ai: Threads: create anywhere; put on any thread (a worker; on a discrete GPU it waits for a free slot and for its copy:
@@ -27,7 +18,7 @@
 #include <vector>
 
 extern "C" {
-#include "rq.h"
+#include "fountain.h"
 #include "xfer.h"
 }
 
@@ -45,21 +36,20 @@ class GpuStream {
   GpuStream(const GpuStream&) = delete;
   GpuStream& operator=(const GpuStream&) = delete;
 
-  // ai: The recording thread's, before any put: a small source block solved on the CPU, its blocks made here (SELF_ESIS: the
-  // ai: first source symbols, the last, K, K + 1 and 2^24 - 1) against rq_enc_symbol's: "" or why not (a device that
-  // ai: makes them wrong sends from the CPU's encoders instead).
+  // Before the first upload, compare GPU headers and payloads with the CPU
+  // for source packets and repairs up to UINT32_MAX. A mismatch selects CPU encoding.
   std::string selfTest();
   // ai: Source block c solved (a worker's): its intermediate symbols written into SYM in place where the device shares the
   // ai: system's memory, else into a free slot (waiting for one), copied onto the device on its second queue and waited
   // ai: for. False where the stream stopped (its destructor). Throws where a copy failed, its own or another worker's
   // ai: (the first failure fails the stream: every put after throws its reason).
-  bool put(uint32_t c, const rq_enc_t* enc);
+  bool put(uint32_t c, const wh_enc_t* enc);
   void stop();    // ai: a put waiting for a slot returns false, and every put after (the sender's teardown)
   bool done();    // ai: every source block's symbols on the device
-  // ai: The recording thread's, once done(): an encode's blocks (n, `stride` bytes apart, each its id's five bytes, a
-  // ai: control block's payload after it) recorded into enc, written into out (the painter's BLOCKS, 384 B a block);
-  // ai: room: the most blocks an encode of this configuration names (encodes in flight: ids()).
-  void blocks(wg::Encoder& enc, const std::shared_ptr<wg::Buffer>& out, const uint8_t* blocks, uint32_t n, size_t stride, uint32_t room);
+  // Consume scheduled IDs directly on the device. The control payload
+  // and high TOI words are constant for the lifetime of the transfer.
+  void blocks(wg::Encoder& enc, const std::shared_ptr<wg::Buffer>& out, const std::shared_ptr<wg::Buffer>& scheduled,
+              uint32_t n, const class XferTx& tx);
   // ai: The recording thread's, once done(): data ids' payloads (364 B each) into out, a submission of its own.
   void host(const xfer_id_t* ids, uint32_t n, uint8_t* out);
   uint64_t symbolBytes() const { return symBytes_; }
@@ -68,13 +58,13 @@ class GpuStream {
   explicit GpuStream(wg::Device& dev) : dev_(dev) {}
   // ai: the blocks' dispatch over a set of SYM, TAB and CHUNKS (the file's, or the self-test's) into out
   void record(wg::Encoder& enc, const std::shared_ptr<wg::Buffer>& sym, const std::shared_ptr<wg::Buffer>& tab, const std::shared_ptr<wg::Buffer>& sourceBlocks,
-              const std::shared_ptr<wg::Buffer>& out, uint32_t n, uint32_t ctl, uint32_t nsb, uint32_t controls);
-  void ids(const uint8_t* blocks, uint32_t n, size_t stride, bool controlsToo, uint32_t room = 0);
+              const std::shared_ptr<wg::Buffer>& out, const std::shared_ptr<wg::Buffer>& idBuffer, uint32_t n, uint32_t ctl, uint32_t nsb, uint32_t controls);
+  void ids(const uint8_t* blocks, uint32_t n, size_t stride);
 
   wg::Device& dev_;
   File f_;
   std::vector<uint32_t> idw_;   // ai: the ids as written
-  uint32_t toiHi_[2] = {};      // ai: the file's TOI's high 24 bits and the session header's (their ids' bytes 8 to 10), PAR's words 4 and 5
+  uint32_t toiHi_[2] = {};      // ai: the file's TOI's high 32 bits and the session header's (bytes 8 to 11), PAR's words 4 and 5
   bool uma_ = false;            // ai: the device shares the system's memory: SYM host-visible, written in place
   std::once_flag symOnce_;      // ai: SYM made by the first worker
   uint64_t symBytes_ = 0;
@@ -82,9 +72,9 @@ class GpuStream {
   std::vector<uint32_t> base_, len_;   // ai: source block c's first symbol in SYM, its L
   std::shared_ptr<wg::BindGroupLayout> bgl_;
   std::shared_ptr<wg::Pipeline> pipe_;
-  std::shared_ptr<wg::Buffer> sym_, tab_, sourceBlocks_, ids_, par_, out_, outRd_, lastSym_, lastOut_;
+  std::shared_ptr<wg::Buffer> sym_, tab_, sourceBlocks_, ids_, par_, out_, outRd_, lastSym_, lastOut_, lastIds_;
   std::shared_ptr<wg::BindGroup> group_;
-  std::vector<uint8_t> ctlUp_;   // ai: a control symbol written into SYM
+  bool headerReady_ = false;
   // ai: the upload slots (host-visible, lMax_ symbols of 384 B each) and their source blocks (-1 free), the source blocks on the
   // ai: device, under mu_
   std::vector<std::shared_ptr<wg::Buffer>> slot_;

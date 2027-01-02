@@ -59,18 +59,18 @@ class Store {
   virtual void forget(const std::string& id) { (void)id; }
   // ai: one block of source block c (its symbol, then its XFER_PAYLOAD = 364-byte payload)
   virtual bool append(uint32_t c, uint32_t sym, const uint8_t* payload) = 0;
-  // ai: source block c's stored records (XFER_BLOCK = 376 B each: the symbol in the id's bytes 0 to 4, bytes 5 to 11
+  // ai: source block c's stored records (XFER_BLOCK = 376 B each: the symbol in the id's bytes 0 to 3, bytes 4 to 11
   // ai: zero, then the payload), in arrival order
   virtual std::vector<uint8_t> read(uint32_t c) = 0;
   // ai: source block c's stored records' symbols alone, in arrival order (2026-11-15): a file store keeps them in a file of
-  // ai: their own beside the records (4 bytes each), so a source block's distinct symbols are counted from 142 KB, not its 16.8
-  // ai: MB of records (xfer_rx_core.cpp solve); by default read off the records
+  // ai: their own beside the records (4 bytes each), so a source block's distinct symbols are counted from about 737 KB for a full
+  // chunk. The default reads them from the records themselves.
   virtual std::vector<uint32_t> ids(uint32_t c);
   virtual void drop(uint32_t c) = 0;
   virtual bool writeOut(uint64_t off, const uint8_t* p, size_t len) = 0;
   // ai: The solvers' own reads and writes (2026-11-15): a source block's records read and its bytes written on the solver's
-  // ai: thread, so the receiving end's thread moves no source block's 16.8 MB of records or 16 MiB of output (a 1 GiB burst on
-  // ai: the S26: that thread busy 22.7 ms a source block, 1.45 s of a 2.45 s tail). A Source is source block c's records as source()
+  // ai: thread. That keeps about 69 MB of records and 64 MiB of output per full chunk off the receiver thread.
+  // A Source is source block c's records as source()
   // ai: left them (its buffered appends written through), read once on any thread; an Out is the transfer's output, a
   // ai: source block's bytes written at their place from any thread (source blocks apart), made durable by noteVerified. null where a
   // ai: store has neither (the memory store): the receiving end reads (read) and writes (writeOut) as before.
@@ -94,7 +94,7 @@ class Store {
   // ai: removeAll; the transfer reports it
   std::string error;
   // ai: The receiver's bounds on a transfer (2026-11-15, the apps' Largest file setting): limit, the largest file it
-  // ai: takes (0: the format's own, 65,535 source blocks of 16 MiB); room, the free space a new transfer needs where its folder
+  // ai: takes (0: the format's 40-bit file length limit); room, the free space a new transfer needs where its folder
   // ai: is, as a multiple of its file (0: none asked; the apps' 1 where filing moves the file, 2 where it copies it,
   // ai: Android's into Downloads). open refuses a transfer past either before it writes anything: refusal "limit" or
   // ai: "room" (cleared as a transfer begins), free the bytes it saw free.

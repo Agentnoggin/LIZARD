@@ -270,7 +270,7 @@ if (process.env.ONLY !== "files") {
 // but the decode settings.
 const CASES = {
   "600k": { length: 600000 }, empty: { length: 0 }, one: { length: PAYLOAD }, small: { length: 50000 },
-  "10m": { length: 10e6 }, "64m": { length: 64e6 },   // 64 MB: four source blocks of 16 MiB
+  "10m": { length: 10e6 }, "64m": { length: 64e6 },   // 64 MB fits in one 64 MiB chunk
   // Source block 1 painted wrong in the first cycle, every 64th block from its fourth, each with its CRC right: the source block decodes
   // to the wrong bytes, its chaining value says so, and the page must refuse it and take the source block again from the
   // second cycle. More than one block, so a frame the receiver happened to skip cannot hide the test.

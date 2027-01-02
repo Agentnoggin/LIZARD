@@ -141,7 +141,6 @@ class FileStore final : public Store {
     error.clear();
     closeAll();
     if (!within(length)) return false;
-    buffersFor(length);
     cur = dir + "/" + id;
     // ai: a folder holding a received file not yet taken out (a take that failed) is never opened again: the same file
     // ai: received again (its TOIs let go, xfer_rx_core.h releaseDone) goes to a folder of its own beside it, id-2 on
@@ -153,8 +152,10 @@ class FileStore final : public Store {
     // ai: description) is made afresh
     const std::vector<uint8_t> had = slurp(cur + "/header");
     xfer_header_t a, b;
-    const bool same = desc && !had.empty() && !xfer_desc_read(had.data(), had.size(), 0, &a, nullptr) &&
-                      !xfer_desc_read(desc, descLen, 0, &b, nullptr) && xfer_same_file(&a, &b) && fs::exists(pathOf(cur + "/out"));
+    const bool described = desc && !xfer_desc_read(desc, descLen, 0, &b, nullptr);
+    buffersFor(described ? b.source_blocks : xfer_source_blocks(length, XFER_LOG2_DEFAULT));
+    const bool same = described && !had.empty() && !xfer_desc_read(had.data(), had.size(), 0, &a, nullptr) &&
+                      xfer_same_file(&a, &b) && fs::exists(pathOf(cur + "/out"));
     if (!same) {
       // ai: room: the free space where the store is (a resumed folder is not asked again: what it holds is there)
       if (room > 0) {
@@ -199,7 +200,7 @@ class FileStore final : public Store {
   }
   bool append(uint32_t c, uint32_t sym, const uint8_t* payload) override {
     Open* h = handle(c);
-    uint8_t r[REC] = {}, i[4];   // ai: zeroed: the id's bytes 5 to 11 (its TOI and spare byte) are no record's
+    uint8_t r[REC] = {}, i[4];   // ai: zeroed: the stored ID omits the chunk and TOI
     xfer_id_put(r, sym);
     memcpy(r + IDB, payload, PAYLOAD);
     put32(i, sym);
@@ -305,7 +306,7 @@ class FileStore final : public Store {
   // ai: this folder's share of the open source blocks: the budget over the folders open, two at least
   size_t cap() const { return std::max<size_t>(2, shared->cap / std::max<size_t>(1, shared->live)); }
   // ai: each open source block's stdio buffers: a page of records (stdio's own size, so its writes land on page boundaries)
-  // ai: and a kilobyte of ids up to 4,096 source blocks (64 GiB), less past it so a file's buffers stay near 20 MB
+  // ai: and a kilobyte of ids up to 4,096 source blocks, less past it so a file's buffers stay near 20 MB
   size_t recBuf = 4096, idsBuf = 1024;
   bool has(uint32_t c) const { return c < sizes.size() && sizes[c] >= 0; }
   void grow(uint32_t c) {
@@ -313,8 +314,7 @@ class FileStore final : public Store {
     const size_t n = std::max<size_t>(size_t(c) + 1, sizes.size() * 2);
     sizes.resize(n, -1); files.resize(n); at.resize(n, NONE);
   }
-  void buffersFor(uint64_t length) {
-    const uint64_t chunks = (length >> 24) + 1;
+  void buffersFor(uint32_t chunks) {
     recBuf = chunks <= 4096 ? 4096 : size_t(std::max<uint64_t>(1024, (uint64_t(4096) * 4096 / chunks) & ~uint64_t(511)));
     idsBuf = chunks <= 4096 ? 1024 : 256;
   }
@@ -447,7 +447,7 @@ class MemoryStore final : public Store {
     if (!fits(REC)) { fail("store: the memory store is full (" + std::to_string(pool->cap) + " B)"); return false; }
     auto& v = chunks[c];
     const size_t at = v.size();
-    v.resize(at + REC);   // ai: zeroed by resize: the id's bytes 5 to 11 too (its TOI and spare byte)
+    v.resize(at + REC);   // ai: zeroed by resize: the chunk and TOI fields too
     xfer_id_put(v.data() + at, sym);
     memcpy(v.data() + at + IDB, payload, PAYLOAD);
     held += REC;

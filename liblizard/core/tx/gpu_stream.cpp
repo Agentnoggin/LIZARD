@@ -1,7 +1,8 @@
-// ai: The sender's blocks made on the GPU (gpu_stream.h), its kernel gpu/slang/src/send_rq_blocks.slang.
+// ai: The sender's blocks made on the GPU (gpu_stream.h), its kernel gpu/slang/src/send_wh_blocks.slang.
 #include "gpu_stream.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -11,13 +12,9 @@
 #include <stdexcept>
 
 #include "gpu_painter.h"
+#include "xfer_tx.h"
 #include "send_plan.h"
 #include "wg.h"
-
-extern "C" {
-#include "rq_plan.h"
-#include "rq_tables.h"
-}
 
 namespace lizard {
 
@@ -25,32 +22,23 @@ namespace {
 constexpr uint32_t T = XFER_PAYLOAD, SB = send::BLOCK_BYTES;
 // ai: the upload slots: a source block's symbols each, the workers waiting for one while the recording thread copies
 constexpr uint32_t SLOTS = 4;
-// ai: TAB's layout (send_plan.h)
-constexpr uint32_t TAB_DEG = send::TAB_DEG, TAB_PLANS = send::TAB_PLANS, TAB_PLAN = send::TAB_PLAN;
-// ai: the self-test's source block (K 275 at 364 B) and its ESIs past the first source symbols
-constexpr size_t SELF_BYTES = 100000;
 std::string mb(uint64_t b) { return std::to_string((b + (1u << 19)) >> 20); }
-// ai: TAB: RFC 6330's tables and each plan's K, K', J, W, P, P1
-std::vector<uint32_t> tabOf(const std::vector<rq_par_t>& plans) {
-  std::vector<uint32_t> tab(TAB_PLANS + TAB_PLAN * plans.size(), 0);
-  std::copy(RQ_V0, RQ_V0 + 256, tab.begin());
-  std::copy(RQ_V1, RQ_V1 + 256, tab.begin() + 256);
-  std::copy(RQ_V2, RQ_V2 + 256, tab.begin() + 512);
-  std::copy(RQ_V3, RQ_V3 + 256, tab.begin() + 768);
-  std::copy(RQ_DEG_F, RQ_DEG_F + 31, tab.begin() + TAB_DEG);
-  for (size_t i = 0; i < plans.size(); i++) {
-    const rq_par_t& q = plans[i];
-    const uint32_t v[6] = {q.K, q.Kp, q.J, q.W, q.P, q.P1};
-    std::copy(v, v + 6, tab.begin() + TAB_PLANS + TAB_PLAN * i);
+
+struct Plan {
+  std::array<uint32_t, WH_GPU_WORDS> tab{};
+  uint32_t rows, k;
+  explicit Plan(size_t len) : rows(wh_gpu_plan(len, tab.data())), k(xfer_symbols(len)) {
+    if (!rows) throw std::runtime_error("no Wirehair V3 plan for " + std::to_string(len) + " bytes");
   }
+};
+std::vector<uint32_t> tabOf(const std::vector<Plan>& plans) {
+  std::vector<uint32_t> tab;
+  tab.reserve(WH_GPU_WORDS * plans.size());
+  for (const auto& p : plans) tab.insert(tab.end(), p.tab.begin(), p.tab.end());
   return tab;
 }
-// ai: a solved source block's symbols at SYM's stride (384 B, the 364 zero padded)
-void spread(const uint8_t* C, uint32_t L, uint8_t* out) {
-  for (uint32_t i = 0; i < L; i++) {
-    std::memcpy(out + size_t{i} * SB, C + size_t{i} * T, T);
-    std::memset(out + size_t{i} * SB + T, 0, SB - T);
-  }
+void spread(const wh_enc_t* enc, uint32_t rows, uint8_t* out) {
+  if (wh_gpu_rows(enc, out, rows, SB)) throw std::runtime_error("invalid Wirehair V3 row layout");
 }
 }  // namespace
 
@@ -59,9 +47,9 @@ std::unique_ptr<GpuStream> GpuStream::create(wg::Device& d, const std::string& a
   checkSendTree(assets);
   std::unique_ptr<GpuStream> s(new GpuStream(d));
   s->f_ = f;
-  // ai: each source block's L from its K (a file has at most two lengths: the full source blocks', a short last one's)
+  // ai: row count for each source block (a file has at most two lengths: the full source blocks', a short last one's)
   std::map<size_t, uint32_t> planOf;
-  std::vector<rq_par_t> plans;
+  std::vector<Plan> plans;
   std::vector<uint32_t> ch;
   uint64_t nsym = 0;
   s->total_ = f.sourceBlocks;
@@ -69,46 +57,46 @@ std::unique_ptr<GpuStream> GpuStream::create(wg::Device& d, const std::string& a
     const size_t cl = std::min(f.sbBytes, f.length - size_t{c} * f.sbBytes);
     auto it = planOf.find(cl);
     if (it == planOf.end()) {
-      rq_par_t q{};
-      if (rq_par_for(rq_symbols(cl, T), &q)) throw std::runtime_error("no RaptorQ block of " + std::to_string(cl) + " B");
       it = planOf.emplace(cl, static_cast<uint32_t>(plans.size())).first;
-      plans.push_back(q);
+      plans.emplace_back(cl);
     }
-    const uint32_t L = plans[it->second].L;
+    const uint32_t L = plans[it->second].rows;
     s->base_.push_back(static_cast<uint32_t>(nsym));
     s->len_.push_back(L);
     s->lMax_ = std::max(s->lMax_, L);
-    ch.insert(ch.end(), {static_cast<uint32_t>(nsym), it->second});
+    ch.insert(ch.end(), {static_cast<uint32_t>(nsym), it->second * WH_GPU_WORDS});
     nsym += L;
   }
   s->ctl_ = static_cast<uint32_t>(nsym);
   nsym += f.controls;
   s->symBytes_ = nsym * SB;
-  const uint64_t slots = uint64_t{SLOTS} * s->lMax_ * SB;
+  // Integrated GPUs write directly to SYM. On discrete GPUs only one
+  // staging slot per concurrent chunk can be in use.
+  s->uma_ = d.kind != wg::Kind::Discrete;
+  const uint32_t slotCount = s->uma_ ? 0 : std::min(SLOTS, s->total_);
+  const uint64_t slots = uint64_t{slotCount} * s->lMax_ * SB;
   const wg::Limits& Lm = d.limits;
   const uint64_t range = std::min<uint64_t>(Lm.maxStorageBufferRange, Lm.maxBufferSize ? Lm.maxBufferSize : UINT64_MAX);
-  // ai: the kernel indexes SYM's vec4u in 32 bits: 30 a symbol
-  if (nsym * 30 >= (uint64_t{1} << 32) || s->symBytes_ > range)
+  // ai: the kernel indexes SYM's vec4u in 32 bits: 24 a symbol
+  if (nsym * (SB / 16) >= (uint64_t{1} << 32) || s->symBytes_ > range)
     throw std::runtime_error("the file's symbols (" + mb(s->symBytes_) + " MB) pass the device's largest buffer (" + mb(range) + " MB)");
   // ai: a quarter of the memory where the device shares the system's (an integrated GPU, a phone's), a half on its own
   const uint64_t share = Lm.deviceLocalBytes / (d.kind == wg::Kind::Discrete ? 2 : 4);
   if (s->symBytes_ + slots > share) throw std::runtime_error("the file's symbols (" + mb(s->symBytes_) + " MB) pass the GPU's share of its memory (" + mb(share) + " MB)");
-  s->bgl_ = d.createBindGroupLayout({wg::Bind::RO, wg::Bind::RO, wg::Bind::RO, wg::Bind::RO, wg::Bind::RW, wg::Bind::RO}, "rq blocks");
-  s->pipe_ = d.createPipeline(wg::readModule(assets, "send_rqBlocks"), s->bgl_, "", "rq blocks");
+  s->bgl_ = d.createBindGroupLayout({wg::Bind::RO, wg::Bind::RO, wg::Bind::RO, wg::Bind::RO, wg::Bind::RW, wg::Bind::RO}, "wh blocks");
+  s->pipe_ = d.createPipeline(wg::readModule(assets, "send_whBlocks"), s->bgl_, "", "wh blocks");
   // ai: SYM is made by the first worker (put): host-visible, zeroed by wg as a host buffer is, where the device shares
   // ai: the system's memory, which takes a while for a large file and is not the configuring thread's (a phone's main one)
-  s->uma_ = d.kind != wg::Kind::Discrete;
   const auto up = [&](const std::vector<uint32_t>& v, const char* id) {
     auto b = d.createBuffer(std::max<size_t>(16, 4 * v.size()), wg::STORAGE | wg::COPY_DST, id, v.empty());
     d.upload(*b, 0, v.data(), 4 * v.size());
     return b;
   };
-  s->tab_ = up(tabOf(plans), "rq TAB");
-  s->sourceBlocks_ = up(ch, "rq CHUNKS");
-  s->par_ = d.createBuffer(32, wg::STORAGE | wg::COPY_DST, "rq PAR", false);
-  for (uint32_t i = 0; !s->uma_ && i < SLOTS; i++) s->slot_.push_back(d.createBuffer(uint64_t{s->lMax_} * SB, wg::STORAGE | wg::MAP_WRITE, "rq SLOT", false));
+  s->tab_ = up(tabOf(plans), "wh TAB");
+  s->sourceBlocks_ = up(ch, "wh CHUNKS");
+  s->par_ = d.createBuffer(32, wg::STORAGE | wg::COPY_DST, "wh PAR", false);
+  for (uint32_t i = 0; i < slotCount; i++) s->slot_.push_back(d.createBuffer(uint64_t{s->lMax_} * SB, wg::STORAGE | wg::MAP_WRITE, "wh SLOT", false));
   s->slotOf_.assign(s->slot_.size(), -1);
-  s->ctlUp_.assign(f.controls, 0);
   return s;
 }
 
@@ -131,19 +119,17 @@ void GpuStream::stop() {
 // ai: family has one queue, queue2 is the queue and the copy goes in turn, under its lock as the ingest's does). Same
 // ai: family, so SYM needs no ownership transfer; a data encode comes after every source block's copy finished (the
 // ai: transfer names no data block before every sink returned), and wg begins every command buffer with a barrier.
-bool GpuStream::put(uint32_t c, const rq_enc_t* enc) {
-  rq_par_t q{};
-  const uint8_t* C = rq_enc_intermediate(enc, &q);
-  if (c >= total_ || q.L != len_[c]) throw std::runtime_error("source block " + std::to_string(c) + " is not the stream's");
+bool GpuStream::put(uint32_t c, const wh_enc_t* enc) {
+  if (c >= total_) throw std::runtime_error("source block index out of range");
   auto& d = dev_;
-  std::call_once(symOnce_, [&] { sym_ = d.createBuffer(symBytes_, wg::STORAGE | (uma_ ? wg::MAP_WRITE : wg::COPY_DST), "rq SYM", false); });
+  std::call_once(symOnce_, [&] { sym_ = d.createBuffer(symBytes_, wg::STORAGE | (uma_ ? wg::MAP_WRITE : wg::COPY_DST), "wh SYM", false); });
   if (!sym_) throw std::runtime_error("no SYM");
   if (uma_) {
     {
       std::lock_guard<std::mutex> l(mu_);
       if (stop_) return false;
     }
-    spread(C, q.L, sym_->mapped + uint64_t{base_[c]} * SB);
+    spread(enc, len_[c], sym_->mapped + uint64_t{base_[c]} * SB);
     std::lock_guard<std::mutex> l(mu_);
     onDevice_++;
     return true;
@@ -157,8 +143,8 @@ bool GpuStream::put(uint32_t c, const rq_enc_t* enc) {
     s = static_cast<size_t>(std::find(slotOf_.begin(), slotOf_.end(), -1) - slotOf_.begin());
     slotOf_[s] = c;
   }
-  spread(C, q.L, slot_[s]->mapped);
   try {
+    spread(enc, len_[c], slot_[s]->mapped);
     d.copyOnQueue2(*slot_[s], 0, *sym_, uint64_t{base_[c]} * SB, uint64_t{len_[c]} * SB);
   } catch (const std::exception& e) {
     // ai: a copy that failed fails the stream: every put waiting for a slot, and every put after, throws its reason, so
@@ -186,50 +172,34 @@ bool GpuStream::done() {
   return onDevice_ == total_;
 }
 
-// ai: The ids of n blocks into IDS, made to hold `room` (at least n) when it must grow; a control block's payload into
-// ai: its symbol the first time it is named (a control block named is final: the session header, the one
-// ai: kind since 2026-11-21). IDS and its bind group are replaced only to grow, which frees what a submission still in
-// ai: flight names (its write and its dispatch): the painter's room is the most blocks any of its encodes names, so
-// ai: IDS grows only when the painter is configured again, nothing in flight; host and the self-test wait for theirs.
-// ai: (Until 2026-11-18 IDS grew with the encodes: a larger one after a smaller, the smaller still in flight, crashed
-// ai: lavapipe in its write to the freed IDS.)
-void GpuStream::ids(const uint8_t* bl, uint32_t n, size_t stride, bool controlsToo, uint32_t room) {
+// Only the self-test and CPU painter readback need explicit host IDs.
+// Both wait for completion before the scratch buffer can grow.
+void GpuStream::ids(const uint8_t* bl, uint32_t n, size_t stride) {
   auto& d = dev_;
   if (!ids_ || ids_->size < 8ull * n) {
-    ids_ = d.createBuffer(8ull * std::max(room, n), wg::STORAGE | wg::COPY_DST, "rq IDS", false);
+    ids_ = d.createBuffer(8ull * n, wg::STORAGE | wg::COPY_DST, "wh IDS", false);
     group_.reset();
   }
-  // ai: queue writes (landing at the head of the encode's submission), not a mapped buffer: the painter keeps several
-  // ai: encodes in flight, each reading its own ids
   idw_.resize(2 * size_t{n});
   uint32_t* ip = idw_.data();
   for (uint32_t i = 0; i < n; i++) {
     const uint8_t* p = bl + i * stride;
     const xfer_id_t id = xfer_id_get(p);
     const xfer_toi_t toi = xfer_toi_get(p);
-    // ai: the id's first two words as BLOCKS writes them (the bare id and the TOI's low 24 bits, bytes 0 to 7); its TOI's
-    // ai: high 24 bits PAR's, the file's (a data block's) and the session's (the session header's): a send's blocks
-    // ai: share the two TOIs
-    const uint64_t w = id | (toi & 0xffffffu) << 40;
-    if (xfer_id_sbn(id) == XFER_CONTROL) toiHi_[1] = uint32_t(toi >> 24); else toiHi_[0] = uint32_t(toi >> 24);
-    ip[2 * i] = static_cast<uint32_t>(w);
-    ip[2 * i + 1] = static_cast<uint32_t>(w >> 32);
-    if (!controlsToo || xfer_id_sbn(id) != XFER_CONTROL) continue;
-    const uint32_t s = xfer_id_esi(id);
-    if (s < f_.controls && !ctlUp_[s]) {
-      uint8_t sb[SB] = {};
-      std::memcpy(sb, p + XFER_ID_BYTES, T);
-      d.writeBuffer(*sym_, uint64_t{ctl_ + s} * SB, sb, SB);
-      ctlUp_[s] = 1;
-    }
+    // The GPU receives the first eight wire bytes per packet. The last
+    // four bytes are shared by all packets of the file or session.
+    ip[2 * i] = xfer_id_esi(id);
+    ip[2 * i + 1] = xfer_id_sbn(id) | (uint32_t(toi) << 16);
+    toiHi_[xfer_id_sbn(id) == XFER_CONTROL] = uint32_t(toi >> 16);
   }
   d.writeBuffer(*ids_, 0, idw_.data(), 8ull * n);
 }
 
 void GpuStream::record(wg::Encoder& enc, const std::shared_ptr<wg::Buffer>& sym, const std::shared_ptr<wg::Buffer>& tab, const std::shared_ptr<wg::Buffer>& sourceBlocks,
-                       const std::shared_ptr<wg::Buffer>& out, uint32_t n, uint32_t ctl, uint32_t nsb, uint32_t controls) {
-  if (!group_ || out != lastOut_ || sym != lastSym_) {
-    group_ = dev_.createBindGroup(bgl_, {sym, ids_, tab, sourceBlocks, out, par_});
+                       const std::shared_ptr<wg::Buffer>& out, const std::shared_ptr<wg::Buffer>& idBuffer, uint32_t n, uint32_t ctl, uint32_t nsb, uint32_t controls) {
+  if (!group_ || out != lastOut_ || sym != lastSym_ || idBuffer != lastIds_) {
+    group_ = dev_.createBindGroup(bgl_, {sym, idBuffer, tab, sourceBlocks, out, par_});
+    lastIds_ = idBuffer;
     lastOut_ = out;
     lastSym_ = sym;
   }
@@ -240,10 +210,18 @@ void GpuStream::record(wg::Encoder& enc, const std::shared_ptr<wg::Buffer>& sym,
   enc.dispatch((n + 1) / 2);
 }
 
-void GpuStream::blocks(wg::Encoder& enc, const std::shared_ptr<wg::Buffer>& out, const uint8_t* bl, uint32_t n, size_t stride, uint32_t room) {
-  if (!done()) throw std::runtime_error("a data block named before every source block's symbols were on the device");
-  ids(bl, n, stride, true, room);
-  record(enc, sym_, tab_, sourceBlocks_, out, n, ctl_, total_, f_.controls);
+void GpuStream::blocks(wg::Encoder& enc, const std::shared_ptr<wg::Buffer>& out, const std::shared_ptr<wg::Buffer>& scheduled,
+                       uint32_t n, const XferTx& tx) {
+  if (!headerReady_) {
+    if (!done()) throw std::runtime_error("GPU packet scheduled before row upload");
+    uint8_t row[SB] = {};
+    std::memcpy(row, tx.header(), XFER_PAYLOAD);
+    dev_.writeBuffer(*sym_, uint64_t{ctl_} * SB, row, SB);
+    headerReady_ = true;
+  }
+  toiHi_[0] = uint32_t(tx.toi() >> 16);
+  toiHi_[1] = uint32_t(tx.headerToi() >> 16);
+  record(enc, sym_, tab_, sourceBlocks_, out, scheduled, n, ctl_, total_, f_.controls);
 }
 
 void GpuStream::host(const xfer_id_t* idv, uint32_t n, uint8_t* out) {
@@ -251,18 +229,18 @@ void GpuStream::host(const xfer_id_t* idv, uint32_t n, uint8_t* out) {
   if (!done()) throw std::runtime_error("a data block named before every source block's symbols were on the device");
   auto& d = dev_;
   if (!out_ || out_->size < uint64_t{SB} * n) {
-    out_ = d.createBuffer(uint64_t{SB} * n, wg::STORAGE | wg::COPY_SRC, "rq OUT", false);
-    outRd_ = d.createBuffer(uint64_t{SB} * n, wg::MAP_READ | wg::COPY_DST, "rq OUT read");
+    out_ = d.createBuffer(uint64_t{SB} * n, wg::STORAGE | wg::COPY_SRC, "wh OUT", false);
+    outRd_ = d.createBuffer(uint64_t{SB} * n, wg::MAP_READ | wg::COPY_DST, "wh OUT read");
   }
   std::vector<uint8_t> bl(size_t{n} * XFER_ID_BYTES);
   for (uint32_t i = 0; i < n; i++) {
     if (xfer_id_sbn(idv[i]) == XFER_CONTROL) throw std::runtime_error("host() makes data blocks alone");
     xfer_id_put(bl.data() + size_t{i} * XFER_ID_BYTES, idv[i]);
   }
-  ids(bl.data(), n, XFER_ID_BYTES, false);
+  ids(bl.data(), n, XFER_ID_BYTES);
   auto e = d.encoder();
   e.beginComputePass();
-  record(e, sym_, tab_, sourceBlocks_, out_, n, ctl_, total_, f_.controls);
+  record(e, sym_, tab_, sourceBlocks_, out_, ids_, n, ctl_, total_, f_.controls);
   e.endPass();
   e.copyBufferToBuffer(*out_, 0, *outRd_, 0, uint64_t{SB} * n);
   d.submit(e)->wait();
@@ -273,49 +251,56 @@ void GpuStream::host(const xfer_id_t* idv, uint32_t n, uint8_t* out) {
 std::string GpuStream::selfTest() {
   try {
     auto& d = dev_;
-    std::vector<uint8_t> data(SELF_BYTES);
-    std::mt19937 g(7);
-    for (auto& b : data) b = static_cast<uint8_t>(g());
-    std::unique_ptr<rq_enc_t, void (*)(rq_enc_t*)> enc(rq_enc_new(data.data(), data.size(), T), rq_enc_free);
-    if (!enc) return "the self-test's encoder";
-    rq_par_t q{};
-    const uint8_t* C = rq_enc_intermediate(enc.get(), &q);
-    std::vector<uint8_t> sym(size_t{q.L} * SB);
-    spread(C, q.L, sym.data());
-    auto symB = d.createBuffer(sym.size(), wg::STORAGE | wg::COPY_DST, "rq SELF SYM", false);
-    d.upload(*symB, 0, sym.data(), sym.size());
-    const std::vector<uint32_t> tab = tabOf({q}), ch = {0, 0};
-    auto tabB = d.createBuffer(4 * tab.size(), wg::STORAGE | wg::COPY_DST, "rq SELF TAB", false);
-    d.upload(*tabB, 0, tab.data(), 4 * tab.size());
-    auto chB = d.createBuffer(8, wg::STORAGE | wg::COPY_DST, "rq SELF CHUNKS", false);
-    d.upload(*chB, 0, ch.data(), 8);
-    // ai: the first source symbols, the last, K, K + 1 and on, and 2^24 - 1
-    std::vector<xfer_id_t> esi;
-    for (uint32_t k = 0; k < 64; k++) esi.push_back(xfer_id(0, k));
-    for (uint32_t k : {q.K - 1, q.K, q.K + 1, q.K + 1000, (1u << 24) - 1}) esi.push_back(xfer_id(0, k));
-    const uint32_t n = static_cast<uint32_t>(esi.size());
-    std::vector<uint8_t> bl(size_t{n} * XFER_ID_BYTES);
-    for (uint32_t i = 0; i < n; i++) xfer_id_put(bl.data() + size_t{i} * XFER_ID_BYTES, esi[i]);
-    ids(bl.data(), n, XFER_ID_BYTES, false);
-    auto outB = d.createBuffer(uint64_t{SB} * n, wg::STORAGE | wg::COPY_SRC, "rq SELF OUT", false);
-    auto rd = d.createBuffer(uint64_t{SB} * n, wg::MAP_READ | wg::COPY_DST, "rq SELF read");
-    auto e = d.encoder();
-    e.beginComputePass();
-    record(e, symB, tabB, chB, outB, n, 0, 1, 0);
-    e.endPass();
-    e.copyBufferToBuffer(*outB, 0, *rd, 0, uint64_t{SB} * n);
-    d.submit(e)->wait();
-    group_.reset();   // ai: its group named the self-test's buffers
-    const uint8_t* r = d.read(*rd, 0, uint64_t{SB} * n);
-    uint8_t want[T];
-    uint32_t bad = 0;
-    for (uint32_t i = 0; i < n; i++) {
-      rq_enc_symbol(enc.get(), xfer_id_esi(esi[i]), want);
-      bad += std::memcmp(want, r + size_t{i} * SB + XFER_ID_BYTES, T) != 0 || std::memcmp(bl.data() + size_t{i} * XFER_ID_BYTES, r + size_t{i} * SB, XFER_ID_BYTES) != 0;
+    // Exercise the six- and five-column samplers, including the last short original.
+    for (size_t bytes : {100000u, 372737u}) {
+      std::vector<uint8_t> data(bytes);
+      std::mt19937 g(7);
+      for (auto& b : data) b = static_cast<uint8_t>(g());
+      std::unique_ptr<wh_enc_t, void (*)(wh_enc_t*)> enc(wh_enc_new(data.data(), data.size(), nullptr), wh_enc_free);
+      if (!enc) return "the self-test's encoder";
+      const Plan q(data.size());
+      std::vector<uint8_t> sym(size_t{q.rows} * SB);
+      spread(enc.get(), q.rows, sym.data());
+      auto symB = d.createBuffer(sym.size(), wg::STORAGE | wg::COPY_DST, "wh SELF SYM", false);
+      d.upload(*symB, 0, sym.data(), sym.size());
+      const std::vector<uint32_t> tab = tabOf({q}), ch = {0, 0};
+      auto tabB = d.createBuffer(4 * tab.size(), wg::STORAGE | wg::COPY_DST, "wh SELF TAB", false);
+      d.upload(*tabB, 0, tab.data(), 4 * tab.size());
+      auto chB = d.createBuffer(8, wg::STORAGE | wg::COPY_DST, "wh SELF CHUNKS", false);
+      d.upload(*chB, 0, ch.data(), 8);
+      // ai: the first source symbols, the last, K, K + 1 and on, the old boundary and the full 32-bit range
+      std::vector<xfer_id_t> esi;
+      for (uint32_t k = 0; k < 64; k++) esi.push_back(xfer_id(0, k));
+      for (uint32_t k : {q.k - 1, q.k, q.k + 1, q.k + 1000, 0xffffffu, 0x1000000u, 0x80000000u, UINT32_MAX}) esi.push_back(xfer_id(0, k));
+      const uint32_t n = static_cast<uint32_t>(esi.size());
+      std::vector<uint8_t> bl(size_t{n} * XFER_ID_BYTES);
+      for (uint32_t i = 0; i < n; i++) {
+        auto* packet = bl.data() + size_t{i} * XFER_ID_BYTES;
+        xfer_id_put(packet, esi[i]);
+        xfer_toi_put(packet, 0xfedcba987654ull);
+      }
+      ids(bl.data(), n, XFER_ID_BYTES);
+      auto outB = d.createBuffer(uint64_t{SB} * n, wg::STORAGE | wg::COPY_SRC, "wh SELF OUT", false);
+      auto rd = d.createBuffer(uint64_t{SB} * n, wg::MAP_READ | wg::COPY_DST, "wh SELF read");
+      auto e = d.encoder();
+      e.beginComputePass();
+      record(e, symB, tabB, chB, outB, ids_, n, 0, 1, 0);
+      e.endPass();
+      e.copyBufferToBuffer(*outB, 0, *rd, 0, uint64_t{SB} * n);
+      d.submit(e)->wait();
+      group_.reset();   // ai: its group named the self-test's buffers
+      const uint8_t* r = d.read(*rd, 0, uint64_t{SB} * n);
+      uint8_t want[T];
+      uint32_t bad = 0;
+      for (uint32_t i = 0; i < n; i++) {
+        if (wh_enc_symbol(enc.get(), xfer_id_esi(esi[i]), want)) return "Wirehair V3 self-test packet";
+        bad += std::memcmp(want, r + size_t{i} * SB + XFER_ID_BYTES, T) != 0 || std::memcmp(bl.data() + size_t{i} * XFER_ID_BYTES, r + size_t{i} * SB, XFER_ID_BYTES) != 0;
+      }
+      if (bad) return "Wirehair V3 GPU mismatch (" + std::to_string(bad) + " of " + std::to_string(n) + ")";
     }
-    return bad ? "its RaptorQ blocks are not the C's (" + std::to_string(bad) + " of " + std::to_string(n) + ")" : "";
+    return "";
   } catch (const std::exception& x) {
-    return std::string("the GPU's RaptorQ blocks: ") + x.what();
+    return std::string("the GPU's Wirehair V3 blocks: ") + x.what();
   }
 }
 

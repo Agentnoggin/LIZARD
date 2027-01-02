@@ -13,7 +13,7 @@ import F from "../build/format.mjs";
 // is only ever reached under node with the variable set.
 const ALT = typeof process !== "undefined" && process.env && process.env.OB_BUILD;
 let M, base;
-// ai: The default build's instance, one a worker or a script: the codec's exports, RaptorQ's and zstd's
+// ai: The default build's instance, one a worker or a script: the codec's exports, Wirehair V3's and zstd's
 // ai: (sim/fountain.mjs, sim/zstd.mjs) are one module since 2026-10-25, so they share it. OB_BUILD's module (an A/B) is
 // ai: init()'s alone; the shims stay the default build's (a build from before has none).
 export function baseModule() { return (base ??= create()); }
@@ -53,10 +53,8 @@ export const MARK_GAPPED_MID = F.MARK_GAPPED_MID, MARK_MERGED_MID = F.MARK_MERGE
 // ai: the gap between two codes of a frame, in modules, where none is set (lizard.h LIZ_GAP_MODULES: the native painter's,
 // ai: gpu/encoder.mjs's and send-worker.mjs's; the page's slider gives another)
 export const GAP_MODULES = F.GAP_MODULES;
-// ai: A block (src/xfer.h, the C's numbers): its 12-byte id, then its 460-byte payload. The id is 96 bits: the bare id
-// ai: (16 bits of source block over 24 of symbol) in bytes 0 to 4, the 48-bit TOI in bytes 5 to 10, both little-endian,
-// ai: and a reserved byte (0). Here a bare id is a number taken apart by arithmetic (40 bits, past JS's 32-bit
-// ai: operators; exact to 2^53), a list of ids a Float64Array; a TOI a number too (48 bits).
+// A 12-byte header (32-bit packet ID, 16-bit chunk, 48-bit TOI) and 364 bytes
+// of payload. The bare ID and TOI each fit exactly in a JavaScript number.
 export const PAYLOAD = F.PAYLOAD, ID_BYTES = F.ID_BYTES, BLOCK = F.ID_BYTES + F.PAYLOAD, CONTROL = F.CONTROL, LOG2_DEFAULT = F.LOG2_DEFAULT;
 const SYMBOLS = 2 ** F.ESI_BITS;
 export const ID_HEADER = F.CONTROL * SYMBOLS;   // ai: the session header's bare id (the control source block's symbol 0)
@@ -64,13 +62,19 @@ export const idSbn = (id) => Math.floor(id / SYMBOLS);
 export const idEsi = (id) => id % SYMBOLS;
 export const isControlId = (id) => idSbn(id) === F.CONTROL;
 export const idOf = (sbn, symbol) => sbn * SYMBOLS + symbol;
-// ai: a block's bare id from its first five bytes and its TOI from the next six; both into them, the reserved byte 0
-export const idGet = (b, o = 0) => b[o] + b[o + 1] * 2 ** 8 + b[o + 2] * 2 ** 16 + b[o + 3] * 2 ** 24 + b[o + 4] * 2 ** 32;
-export const toiGet = (b, o = 0) => { let t = 0; for (let i = F.TOI_BYTES - 1; i >= 0; i--) t = t * 256 + b[o + F.ID_TOI + i]; return t; };
+// Both fields are little-endian. Multiplication preserves bits above bit 31.
+const read48 = (b, i) => b[i] + b[i + 1] * 256 + b[i + 2] * 2 ** 16 +
+  b[i + 3] * 2 ** 24 + b[i + 4] * 2 ** 32 + b[i + 5] * 2 ** 40;
+const write48 = (b, i, v) => {
+  b[i] = v; b[i + 1] = v >>> 8; b[i + 2] = v >>> 16; b[i + 3] = v >>> 24;
+  const hi = Math.floor(v / 2 ** 32);
+  b[i + 4] = hi; b[i + 5] = hi >>> 8;
+};
+export const idGet = (b, o = 0) => read48(b, o);
+export const toiGet = (b, o = 0) => read48(b, o + F.ID_TOI);
 export const idPut = (b, o, id, toi = 0) => {
-  for (let i = 0; i < F.ID_TOI; i++, id = Math.floor(id / 256)) b[o + i] = id % 256;
-  for (let i = 0; i < F.TOI_BYTES; i++, toi = Math.floor(toi / 256)) b[o + F.ID_TOI + i] = toi % 256;
-  b[o + F.ID_BYTES - 1] = 0;
+  write48(b, o, id);
+  write48(b, o + F.ID_TOI, toi);
 };
 export const hex = (a) => Array.from(a, (v) => v.toString(16).padStart(2, "0")).join("");
 export const PAINTED_MARGIN = () => F.QUIET;
@@ -141,7 +145,7 @@ const u64 = (m, p) => m.HEAPU32[p >> 2] + m.HEAPU32[(p >> 2) + 1] * 2 ** 32;
 // ai: frames (the pages' sender is the threaded module's, lizard-web/send-worker.mjs). A file's bytes, its name, the source
 // ai: block size's power of two (the C's choice unless given), the schedule's seed (a random one unless given), zstd
 // ai: where the bytes are the default client's stream, the sender's name its description carries (none unless given). frameIds(n) takes the next n blocks of the schedule and gives
-// ai: their ids (a Float64Array: a bare id is 40 bits); block(id, out) and toiFor(id) answer for the frame's ids; info is
+// ai: their ids (a Float64Array: a bare id is 48 bits); block(id, out) and toiFor(id) answer for the frame's ids; info is
 // ai: liz_tx_info's (cycle, root, seed, sbLog2, sourceBlocks, length); K(c) source block c's source symbols.
 export class Sender {
   constructor(bytes, { name = "", sbLog2 = -1, seed = null, zstd = false, sender = "" } = {}) {
@@ -248,7 +252,7 @@ export function refreshHeld(places, total, seq, before) {
 // ai: One run's state: the setting, the format's places and the frame before's ids. A new format (start, a re-pick) or
 // ai: a stop forgets the frame before, so the next frame is new throughout. next(seq, total, take): the ids of the
 // ai: frame painted seq-th, take(m) giving the m new ids in order (asked only for m > 0): { ids, fresh, m }, fresh[t] 1
-// ai: where block t took a new id; the ids a Float64Array (a bare block id is 40 bits).
+// ai: where block t took a new id; the ids a Float64Array (a bare block id is 48 bits).
 export class Refresh {
   constructor() { this.every = TIER_RATES.map(() => 1); this.subch = 0; this.blocks = 0; this.qpsk = false; this.places = null; this.prev = null; }
   setEvery(every) { this.every = everyOf(every); this.places = this.blocks ? refreshPlaces(this.subch, this.blocks, this.every, this.qpsk) : null; }
@@ -375,7 +379,7 @@ export function streamMatches(id, bytes) {
 // ai: A frame's T blocks from its ids, laid out as the codec takes them (BLOCK bytes each): each its 12-byte id
 // ai: (src/xfer.h: the bare id, then toi: a number, every block's, or toi(id), a sender's toiFor) and its payload,
 // ai: payload(id, out) its PAYLOAD bytes, the test stream's (streamBlock) unless given. ids: the first of a run of T, or
-// ai: the T ids (a Float64Array: a bare id is 40 bits). Into out, or a new buffer; returned.
+// ai: the T ids (a Float64Array: a bare id is 48 bits). Into out, or a new buffer; returned.
 export function frameBlocks(ids, T, { toi = 1, payload = null } = {}, out = new Uint8Array(T * BLOCK)) {
   for (let t = 0; t < T; t++) {
     const id = typeof ids === "number" ? ids + t : ids[t], o = t * BLOCK;

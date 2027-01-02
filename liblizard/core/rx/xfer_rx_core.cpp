@@ -16,8 +16,7 @@
 #include <thread>
 
 extern "C" {
-#include "rq.h"
-#include "rq_plan.h"
+#include "fountain.h"
 #include "xfer.h"
 }
 
@@ -60,43 +59,45 @@ static std::string jstr(const std::string& v) {
   return o + "\"";
 }
 
-// ai: A source block keeps no list of refused symbols (no ban list since 2026-11-21: a rejected source block's symbols
-// ai: are dropped and collected again, reject below). Since 2026-11-15 a source block keeps no set of the symbols it
-// ai: holds either: a send's ids are each pass of a source block's 2^24
-// ai: in an order of its own (core/tx/xfer_tx.cpp esiOf), so they never repeat within a send; a camera's repeats are
-// ai: the judge's (seenIds); the rare repeat across sends (K / 2^24 of a source block's) is dropped at its solve. The dense runs
-// ai: of bits held until then (Bits, 2026-11-14) would have grown to 2 MiB a source block over shuffled ids.
-// ai: v radix-sorted (24-bit keys, two stable passes of 12 bits), O(n)
-void radix24(std::vector<uint32_t>& v) {
-  std::vector<uint32_t> t(v.size());
-  for (int shift = 0; shift < 24; shift += 12) {
-    std::array<uint32_t, 4097> cnt{};
-    for (uint32_t x : v) cnt[((x >> shift) & 0xfff) + 1]++;
-    for (int b = 0; b < 4096; b++) cnt[b + 1] += cnt[b];
-    for (uint32_t x : v) t[cnt[(x >> shift) & 0xfff]++] = x;
-    v.swap(t);
+// The judge filters recent repeats. At solve time count distinct 32-bit
+// IDs across all senders and stored records. Collect all four byte histograms
+// in one scan, then sort stably from least to most significant byte.
+void sortPacketIds(std::vector<uint32_t>& ids) {
+  std::array<std::array<uint32_t, 256>, 4> counts{};
+  for (const uint32_t x : ids)
+    for (unsigned i = 0; i < counts.size(); ++i) ++counts[i][(x >> (8 * i)) & 255u];
+  std::vector<uint32_t> tmp(ids.size());
+  for (unsigned i = 0; i < counts.size(); ++i) {
+    auto& offsets = counts[i];
+    uint32_t sum = 0;
+    for (auto& n : offsets) {
+      const auto count = n;
+      n = sum;
+      sum += count;
+    }
+    for (const uint32_t x : ids) tmp[offsets[(x >> (8 * i)) & 255u]++] = x;
+    ids.swap(tmp);
   }
 }
 
-// ai: sim/fountain.mjs Decoder: a source block's RaptorQ decoder (src/rq.h), its symbols the ids' 24-bit ESIs; it takes every
-// ai: symbol it is given and solves from K on
+// The output allocation stays with the decoder while a short rank waits
+// for another packet. On success move it directly into the store job.
 struct Dec {
-  rq_dec_t* d = nullptr;
-  uint32_t bytes = 0;
-  ~Dec() { rq_dec_free(d); }
-  bool create(uint32_t messageBytes) {
-    bytes = messageBytes;
-    d = rq_dec_new(messageBytes, PAYLOAD, 1u << XFER_ESI_BITS);
-    return d != nullptr;
+  std::vector<uint8_t> output;
+  std::unique_ptr<wh_dec_t, decltype(&wh_dec_free)> d{nullptr, wh_dec_free};
+  size_t bytes = 0;
+  bool create(uint32_t len) {
+    bytes = len;
+    try { output.resize(size_t(xfer_symbols(len)) * PAYLOAD); }
+    catch (const std::bad_alloc&) { return false; }
+    d.reset(wh_dec_new(len, output.data()));
+    return bool(d);
   }
-  // ai: 1 once the source block is whole, 0 for more, -1 out of memory
-  int add(uint32_t sym, const uint8_t* p) { return rq_dec_add(d, sym, p); }
-  // ai: a symbol kept with no solve tried (0, -1 out of memory): a rank-short source block's records, its next add solving
-  int hold(uint32_t sym, const uint8_t* p) { return rq_dec_hold(d, sym, p); }
+  int add(uint32_t sym, const uint8_t* p) { return wh_dec_add(d.get(), sym, p); }
   std::vector<uint8_t> recover() {
-    std::vector<uint8_t> o(bytes);
-    if (rq_dec_recover(d, o.data())) o.clear();
-    return o;
+    d.reset();
+    output.resize(bytes);
+    return std::move(output);
   }
 };
 
@@ -127,7 +128,7 @@ struct XferRxCore::Rx {
   // ai: (the header, the list); the solver holds the records in a decoder, lets them go, solves, recovers and checks the
   // ai: source block; the result is taken back on this thread (settle), where the store and the source block's state are touched. At
   // ai: most one job a solver is out (its records read as it goes): the rest wait as source block numbers, so a burst holds
-  // ai: about 36 MB a solver at 16 MiB source blocks, not every source block's records at once. A solver's thread starts with
+  // ai: about 155 MiB per solver at 64 MiB, not every source block's records at once. A solver's thread starts with
   // ai: the first job it is needed for (2026-11-25: a receiver with nothing to solve holds no thread for them, which in the
   // ai: web's threaded module is a worker each), and stays. No pool (solvers 0: the library's, and the plain wasm module's,
   // ai: which has no threads; or no thread could be had): the job runs here, inline, as before. A job names its transfer by its
@@ -135,7 +136,7 @@ struct XferRxCore::Rx {
   // ai: at: the blocks forwarded when the source block's solve was asked for (doneAt, below)
   struct Job { uint32_t c = 0; uint64_t serial = 0, at = 0; uint32_t len = 0, nrecs = 0; std::vector<uint8_t> recs; xfer_header_t h{}; };
   // ai: cv: the source block's chaining value (two source blocks or more), xfer_sb_check's
-  struct Done { uint32_t c = 0; uint64_t serial = 0, at = 0; uint32_t nrecs = 0, dups = 0; bool solved = false, ok = false, oom = false, few = false; std::vector<uint8_t> out; std::unique_ptr<Dec> dec; double ms = 0; uint8_t cv[XFER_CV] = {}; };
+  struct Done { uint32_t c = 0; uint64_t serial = 0, at = 0; uint32_t nrecs = 0; bool solved = false, ok = false, oom = false; std::vector<uint8_t> out; std::unique_ptr<Dec> dec; double ms = 0; uint8_t cv[XFER_CV] = {}; };
 
   // ai: One transfer this receiver holds (2026-11-19): a file, from
   // ai: its session header's description on, each source block checked against its root, its blocks in a store
@@ -231,7 +232,7 @@ struct XferRxCore::Rx {
         if (!store->append(c, sym, p)) return stop();
         s.recs++;
         const int rc = s.dec->add(sym, p);
-        if (rc < 0) say("xfer: RaptorQ out of memory on source block " + std::to_string(c));
+        if (rc < 0) return reject(c, s);
         if (rc == 1) recovered(c);
         return;
       }
@@ -272,13 +273,12 @@ struct XferRxCore::Rx {
     // ai: XferReceiver.solve: source block c's K symbols are in. With solvers, waiting for one (dispatch); without, solved here.
     void solve(uint32_t c) {
       SbState& s = sbs[c];
-      // ai: its distinct symbols counted from the store's ids first (142 KB read, not the records' 16.8 MB; 2026-11-15):
+      // ai: Count distinct IDs first. At 64 MiB this reads about 737 KB of IDs before loading 69 MB of records.
       // ai: fewer than K (repeats across sends) and the source block collects on, no records read and no solver taken. The A/B
       // ai: that asked for it: a sender started again at half, 1 GiB, the tail 12% longer with each source block's first try
       // ai: reading its records for nothing (research/build/idorder-2026-11-15/ab_tail.cpp)
       std::vector<uint32_t> ids = store->ids(c);
-      for (auto& v : ids) v &= XFER_ESI_MASK;
-      radix24(ids);
+      sortPacketIds(ids);
       const uint32_t distinct = uint32_t(std::unique(ids.begin(), ids.end()) - ids.begin());
       if (distinct < hdr->K[c]) {
         s.dups = s.recs - std::min(s.recs, distinct);
@@ -319,15 +319,9 @@ struct XferRxCore::Rx {
       ms += d.ms;
       if (!hdr || done || d.c >= sbs.size() || sbs[d.c].state != SOLVING) return;
       SbState& s = sbs[d.c];
-      if (d.few) {
-        s.dups = d.dups;
-        s.state = COLLECTING;
-        if (full(d.c, s)) solve(d.c);   // ai: the repeats' worth came while it solved
-        return;
-      }
       if (d.oom) {
         // ai: the JS throws here: out of memory, the source block collected afresh
-        say("xfer: no RaptorQ decoder for source block " + std::to_string(d.c));
+        say("xfer: no Wirehair V3 decoder for source block " + std::to_string(d.c));
         return rejectSolved(d.c, s, d.nrecs);
       }
       if (d.solved) {
@@ -341,13 +335,16 @@ struct XferRxCore::Rx {
         if (verified + 1 == hdr->h.source_blocks && !doneAt) doneAt = lastAsked;
         return accept(d.c, s);
       }
-      // ai: RaptorQ wanted a block more than K (about 1% of source blocks): the blocks stored since the job's feed it, the rest
+      // ai: Wirehair V3 needs another independent packet: the blocks stored since the job's feed it, the rest
       // ai: as they come (add), kept until the source block is verified
       s.dec = std::move(d.dec); s.state = HOT; over++;
       if (s.recs > d.nrecs) {
         const auto recs = store->read(d.c);
-        for (size_t o = size_t(d.nrecs) * REC; o + REC <= recs.size(); o += REC)
-          if (s.dec->add(uint32_t(xfer_id_get(recs.data() + o)), recs.data() + o + XFER_ID_BYTES) == 1) return recovered(d.c);
+        for (size_t o = size_t(d.nrecs) * REC; o + REC <= recs.size(); o += REC) {
+          const int rc = s.dec->add(xfer_id_esi(xfer_id_get(recs.data() + o)), recs.data() + o + XFER_ID_BYTES);
+          if (rc < 0) return rejectSolved(d.c, s, uint32_t(o / REC + 1));
+          if (rc == 1) return recovered(d.c);
+        }
       }
     }
     void recovered(uint32_t c) {
@@ -525,63 +522,24 @@ struct XferRxCore::Rx {
     Done d;
     d.c = j.c; d.serial = j.serial; d.at = j.at; d.nrecs = j.nrecs;
     const double t = nowMs();
-    // ai: the solve over the records where they lie (src/rq_plan.h): the plan from their symbols' ESIs, the symbol work
-    // ai: reading each payload in its record, the source block recovered straight into its bytes; no copy into a decoder
-    // ai: (2026-11-15, the S26: a 1 GiB burst's tail 2.28 and 2.35 s against 2.54 and 2.89 held in a decoder, the solve
-    // ai: work 13 to 16% less)
-    // ai: each symbol once (a repeat across sends, K / 2^24 of a source block's, stored as it came: the source block keeps no set of
-    // ai: its symbols since 2026-11-15), the first record of an ESI kept, the order the records came in
-    // ai: the records' indexes radix-sorted by their 24-bit ESIs (two stable passes of 12 bits, so an ESI's first
-    // ai: record stays first), each ESI's first kept, then back in arrival order by one pass over the kept marks
-    const size_t all = j.recs.size() / REC;
-    std::vector<uint32_t> key(all), at(all), tmp(all);
-    for (size_t k = 0; k < all; k++) key[k] = uint32_t(xfer_id_get(j.recs.data() + k * REC)) & XFER_ESI_MASK, at[k] = uint32_t(k);
-    for (int shift = 0; shift < 24; shift += 12) {
-      std::array<uint32_t, 4097> cnt{};
-      for (uint32_t k : at) cnt[((key[k] >> shift) & 0xfff) + 1]++;
-      for (int b = 0; b < 4096; b++) cnt[b + 1] += cnt[b];
-      for (uint32_t k : at) tmp[cnt[(key[k] >> shift) & 0xfff]++] = k;
-      at.swap(tmp);
-    }
-    std::vector<uint8_t> keep(all, 0);
-    for (size_t i = 0; i < all; i++) keep[at[i]] = i == 0 || key[at[i]] != key[at[i - 1]];
-    at.clear();
-    for (size_t k = 0; k < all; k++) if (keep[k]) at.push_back(uint32_t(k));
-    const auto esiAt = [&](uint32_t k) { return key[k]; };
-    const size_t n = at.size();
-    // ai: fewer than K symbols once repeats are dropped: no solve and no decoder (a decoder would hold the source block's
-    // ai: symbols in memory, and near a resumed transfer's end every source block would at once); the source block collects that many
-    // ai: more (commit)
-    d.dups = uint32_t(all - n);
-    if (n < xfer_symbols(j.len)) {
-      d.few = true;
-      d.ms = nowMs() - t;
-      return d;
-    }
-    std::vector<uint32_t> esi(n);
-    std::vector<const uint8_t*> sym(n);
-    for (size_t k = 0; k < n; k++) esi[k] = esiAt(at[k]), sym[k] = j.recs.data() + size_t(at[k]) * REC + XFER_ID_BYTES;
-    rq_plan_t* pl = nullptr;
-    const int pr = rq_plan_for(j.len, PAYLOAD, uint32_t(n), esi.data(), &pl);
-    if (pr == 1) {
-      // ai: C not cleared first: rq_plan_exec writes every column of it (2026-11-15; a vector's 17 MB of zeros before)
-      std::unique_ptr<uint8_t[]> C;
-      try { C.reset(new uint8_t[size_t(pl->p.L) * PAYLOAD]); d.out.resize(j.len); } catch (const std::bad_alloc&) { d.oom = true; }
-      if (!d.oom && (rq_plan_exec(pl, PAYLOAD, uint32_t(n), sym.data(), C.get()) || rq_plan_recover(pl, C.get(), PAYLOAD, j.len, d.out.data()))) d.oom = true;
-      rq_plan_free(pl);
-      if (!d.oom) {
-        d.solved = true;
-        d.ok = xfer_sb_check(&j.h, j.c, d.out.data(), d.out.size(), d.cv) == 0;
+    // solve() already counted distinct IDs before queueing. V3 recognizes
+    // repeats while consuming records in arrival order, including on resume.
+    auto dec = std::make_unique<Dec>();
+    if (!dec->create(j.len)) d.oom = true;
+    else {
+      int result = 0;
+      for (size_t off = 0; off + REC <= j.recs.size() && !result; off += REC) {
+        const auto* record = j.recs.data() + off;
+        result = dec->add(xfer_id_esi(xfer_id_get(record)), record + XFER_ID_BYTES);
       }
-    } else if (pr < 0) {
-      d.oom = true;
-    } else {
-      // ai: a rank short (about 0.5% of source blocks at K): a decoder holding the records, back to take the blocks as they come
-      auto dec = std::make_unique<Dec>();
-      if (!dec->create(j.len)) d.oom = true;
-      for (size_t k = 0; !d.oom && k < n; k++)
-        if (dec->hold(esi[k], sym[k]) < 0) d.oom = true;
-      if (!d.oom) d.dec = std::move(dec);
+      if (result == 0) d.dec = std::move(dec);
+      else {
+        d.solved = true;
+        if (result == 1) {
+          d.out = dec->recover();
+          d.ok = xfer_sb_check(&j.h, j.c, d.out.data(), d.out.size(), d.cv) == 0;
+        }
+      }
     }
     d.ms = nowMs() - t;
     return d;

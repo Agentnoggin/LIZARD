@@ -27,7 +27,7 @@ endif()
 # ai: threads and no GPU (the core leaves them out under emscripten), the codec's vector paths on WebAssembly SIMD, C++
 # ai: exceptions as wasm's own (XferTx throws; every entry point catches), one ES module with its .wasm in LIZ_WASM_DIST.
 # ai: It exports the C API and, beside it, the codec's own interface (src/wasm.c: the tree's pages, the native generator
-# ai: and the lab through sim/ob.mjs; no stable interface), with RaptorQ (src/rq.c) and zstd's shim inside.
+# ai: and the lab through sim/ob.mjs; no stable interface), with Wirehair V3 (src/fountain.cpp) and zstd's shim inside.
 # ai: LIZ_WASM_MVP (liblizard/build.sh mvp, the "wasm-mvp" preset): the same module as WebAssembly 1.0 with no extension,
 # ai: the library's fallback for an engine without SIMD (bindings/wasm loads it there): the codec's scalar paths (no
 # ai: -msimd128, so src/simd.h defines no OB_SIMD), exceptions through JS, lizard-mvp.mjs and its .wasm. Emscripten's
@@ -88,7 +88,7 @@ if(EMSCRIPTEN)
   target_include_directories(lizard PRIVATE src core/tx)
   # ai: the C API, then the codec's own exports (src/wasm.c and what it reaches; an in-tree interface, no stability
   # ai: promise), zstd's shim by name (the default client's pack, sim/pack.mjs: nothing in the library calls it, so its
-  # ai: object is linked only for these), RaptorQ (src/rq.h: the transfer's fountain for sim/fountain.mjs), then the allocator
+  # ai: object is linked only for these), Wirehair V3 (src/fountain.h: the transfer's fountain for sim/fountain.mjs), then the allocator
   set(LIZ_WASM_EXPORTS _liz_version _liz_last_error _liz_last_error_code _liz_simd _liz_ring_cells _liz_ring_modules _liz_geometry_of _liz_room_for
       _liz_radius_for _liz_camera_for _liz_pick _liz_blocks_for _liz_tiers_for _liz_tiers_share _liz_tiers_default _liz_block_place_of _liz_encoder_new _liz_encoder_free _liz_encoder_geometry _liz_encoder_paint _liz_decoder_new
       _liz_decoder_free _liz_decoder_max_blocks _liz_decode _liz_layout_rects _liz_tx_new
@@ -111,7 +111,7 @@ if(EMSCRIPTEN)
       _liz_bundle_new _liz_bundle_free _liz_bundle_add _liz_bundle_make _liz_bundle_name _liz_bundle_entry_get
       _lizard_format_json _lizard_n_for _lizard_pxm_for _ob_fmt_layout
       _lizard_zstd_bound _lizard_zstd_compress _lizard_zstd_decompress _lizard_zstd_frame_content _lizard_zstd_frame_bytes
-      _rq_symbols _rq_enc_new _rq_enc_symbol _rq_enc_free _rq_dec_new _rq_dec_add _rq_dec_recover _rq_dec_free
+      _wh_enc_new _wh_enc_symbol _wh_enc_free _wh_dec_new _wh_dec_add _wh_dec_recover _wh_dec_free
       _lizw_send_tables
       _malloc _free)
   if(LIZ_WASM_THREADS)
@@ -123,7 +123,7 @@ if(EMSCRIPTEN)
          _lizw_rx_results _lizw_rx_res _lizw_rx_size _lizw_rx_ceiling _lizw_rx_lost _lizw_rx_tick _lizw_rx_progress _lizw_rx_data
          _lizw_rx_release _lizw_rx_forget _lizw_rx_clear _lizw_rx_pause _lizw_file_away _lizw_unpack
          _lizw_prepare _lizw_prep_slot _lizw_prep_state _lizw_prep_why _lizw_prep_tx _lizw_prep_sent _lizw_prep_name _lizw_prep_compression
-         _lizw_prep_cancel _lizw_prep_free
+         _lizw_prep_cancel _lizw_prep_free _lizw_wh_info _lizw_wh_rows _lizw_wh_frame
          _lizw_gpu_open _lizw_gpu_device _lizw_gpu_why _lizw_gpu_errors _lizw_gpu_tree _lizw_rx_gpu _lizw_rx_gpu_free _lizw_rx_step _lizw_rx_gpu_state _lizw_rx_gpu_why)
   endif()
   string(REPLACE ";" "," LIZ_WASM_EXPORTS "${LIZ_WASM_EXPORTS}")
@@ -207,7 +207,7 @@ endif()
 if(NOT MSVC)
   target_compile_options(lizard PRIVATE -Wall -Wextra -Wno-unused-parameter -ffp-contract=off)
 endif()
-# ai: exactly the C API exported: the engine's own symbols (BLAKE3, RaptorQ, the codec) and the standard library's
+# ai: exactly the C API exported: the engine's own symbols (BLAKE3, Wirehair V3, the codec) and the standard library's
 # ai: template instances kept out (libstdc++ marks its templates visible whatever the preset). On Windows only what
 # ai: LIZ_API marks dllexport is exported.
 if(CMAKE_SYSTEM_NAME MATCHES "Linux|Android")
@@ -237,6 +237,7 @@ else()
 endif()
 install(TARGETS lizard LIBRARY DESTINATION lib ARCHIVE DESTINATION lib RUNTIME DESTINATION bin)
 install(FILES include/lizard.h DESTINATION include)
+install(FILES vendor/wirehair/LICENSE vendor/wirehair/PATENTS.md DESTINATION share/lizard/licenses/wirehair)
 # ai: the engines' GPU files, installed under share/lizard (the config's assets): the decoder variants LIZ_GPU_VARIANTS
 # ai: names (all six by default, 21 MB; f32-sg alone 10 MB with the sender's; the receiver takes the best the device
 # ai: runs of those) and the sender's, out of the generated tree LIZ_GPU_TREE
@@ -271,6 +272,12 @@ endif()
 
 if(LIZ_TESTS AND NOT EMSCRIPTEN)
   enable_testing()
+  add_executable(lizard_fountain_test test/fountain_test.cpp)
+  target_link_libraries(lizard_fountain_test PRIVATE lizard_xfer_core)
+  add_test(NAME fountain COMMAND lizard_fountain_test)
+  add_executable(lizard_xfer_test test/xfer_test.c)
+  target_link_libraries(lizard_xfer_test PRIVATE lizard_xfer_core)
+  add_test(NAME xfer COMMAND lizard_xfer_test ${CMAKE_CURRENT_SOURCE_DIR}/vendor/blake3/test_vectors/test_vectors.json)
   add_executable(lizard_roundtrip api/tests/roundtrip.c)
   target_link_libraries(lizard_roundtrip PRIVATE lizard)
   # ai: the web picker's table, where node and the codec's wasm are there to print it (build.sh)

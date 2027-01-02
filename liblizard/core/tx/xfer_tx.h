@@ -1,13 +1,13 @@
 // ai: The transfer's sending end (2026-10-01; the web's JS sender, sim/xfer.mjs XferSender, ported name for name, its twin until 2026-11-25), over
-// ai: liblizard/src/xfer.c (the source blocks' chaining values, their root, the header) and RaptorQ (liblizard/src/rq.h), as
-// ai: the receiving end (rx/xfer_rx.h) takes them. A file goes in 2^sb_log2 source blocks (16 MiB, xfer_sb_log2_for; a
-// ai: file to 65,535 source blocks, about 1 TiB), a RaptorQ source block over each source block's own bytes (the transfer compresses
+// ai: liblizard/src/xfer.c (the source blocks' chaining values, their root, the header) and Wirehair V3 (liblizard/src/fountain.h), as
+// ai: the receiving end (rx/xfer_rx.h) takes them. A file goes in chunks of 2^sb_log2 bytes, 64 MiB by default.
+// A 40-bit file length and 16-bit chunk index bound each transfer. Wirehair V3 codes each chunk separately (the transfer compresses
 // ai: nothing, a client packs a file before it, pack.h); the session header on a control slot about every eighth of a
 // ai: cycle (no manifest since 2026-11-21); data blocks by the carousel, shuffled in a frame.
 // ai: The TOIs (src/xfer.h): the file's its description's (xfer_toi_of), whatever the seed, so every sender's blocks of
 // ai: one description are one object's; the session header's the session's, drawn from the seed (sessionToi).
 // ai: frameIds gives bare ids, toiFor each one's TOI.
-// ai: The carousel's seed (2026-11-14): each source block's symbols' order (each pass of its 2^24 ids its own, 2026-11-15), each round's order of the source blocks and each frame's
+// ai: The carousel's seed (2026-11-14): each source block's symbols' order (each pass of its 2^32 ids its own, 2026-11-15), each round's order of the source blocks and each frame's
 // ai: shuffle are drawn from it, a random one a sender unless set before the first frame (reseed), so no send repeats
 // ai: another's ids or their places in the frame, and no period of the carousel meets a periodic loss (an exact round
 // ai: of every source block put each source block in frames of one parity where the source blocks were twice a frame's data blocks). The
@@ -25,8 +25,7 @@
 // ai: and starts no worker; the sender's first configure starts them (makeOnCpu), with a sink where the GPU streams the
 // ai: blocks (core/tx/gpu_stream.h): each source block's encoder as it is made, then let go (no spill, nothing held
 // ai: twice), block() giving zeros for its data ids (the GPU makes them).
-// ai: The spill (2026-11-14; a folder given): no source block keeps its encoder (its L intermediate symbols, about 1.02 times its
-// ai: bytes); its symbols go to
+// ai: The spill (2026-11-14; a folder given): no source block keeps its encoder after writing its symbols to
 // ai: one unlinked file in segments of a quarter of its blocks (at least 64), three a source block (the one being sent, the
 // ai: next, and the one before, which a frame's ids may still name), about 0.75 times the file. A source block entering a
 // ai: segment asks for the one after; one thread makes it (the source block's encoder again from the mapped file, the
@@ -47,7 +46,7 @@
 #include <vector>
 
 extern "C" {
-#include "rq.h"
+#include "fountain.h"
 #include "xfer.h"
 }
 
@@ -63,6 +62,21 @@ struct XferDesc;
 // ai: that; the test stream's too where it is seeded (lizard.h liz_tx_seed)
 xfer_toi_t sessionToi(uint32_t seed, xfer_toi_t avoid = 0);
 
+// Fixed-size input to send_schedule.slang. The host reserves a range for
+// progress and continuity across reconfiguration. Each slot can then be
+// evaluated independently. A zero round length selects the test stream.
+// due holds the control period and phase for uniform cadence or the mask
+// of active delays for held slots. size packs slots, frames and batch mode.
+struct PacketFrame {
+  uint32_t roundLo = 0, roundHi = 0, tailLo = 0, tailHi = 0;
+  uint32_t phase = 0, offset = 0, rounds = 0, weight = 0;
+  uint32_t full = 0, seed = 0, frame = 0, fresh = 0;
+  uint32_t data = 0, due = 0, toi = 0, size = 0;
+  static PacketFrame test(uint64_t first, xfer_toi_t object, uint32_t fresh);
+  xfer_id_t id(uint32_t rank) const;
+};
+static_assert(sizeof(PacketFrame) == 16 * sizeof(uint32_t), "send_schedule.slang frame layout");
+
 class XferTx {
  public:
   // ai: data: the file's bytes, alive as long as this (the app maps the file); name as the header carries it (one past
@@ -70,7 +84,7 @@ class XferTx {
   // ai: Throws std::runtime_error where the file cannot go (too many source blocks, an encoder out of memory). Returns
   // ai: with the root and the header made (the chaining values hashed a thread a physical core); the source blocks are made
   // ai: after it by a worker a physical core, each taking the next source block, until every one is (fault() says a failure);
-  // ai: the destructor stops and joins them. sbLog2 -1: xfer_sb_log2_for's for the length (16 MiB).
+  // ai: the destructor stops and joins them. sbLog2 -1: xfer_sb_log2_for's for the length (64 MiB).
   // ai: spillDir: a folder for the spill (above; "" none: every encoder kept), its file made there and unlinked at once.
   // ai: stopped, where given, is asked before each source block's hash: true stops the constructor with std::runtime_error
   // ai: ("cancelled") (a make the app let go, 2026-11-16; the source blocks after it stop at the destructor as before).
@@ -103,8 +117,12 @@ class XferTx {
   // ai: The bare ids of the next frame of n blocks, each under toiFor's TOI (advances the carousel: a frame asked for
   // ai: twice is two frames).
   void frameIds(xfer_id_t* out, int n);
+  // Reserve only the new slots. Zero means every slot is held.
+  PacketFrame reserveFrame(uint32_t fresh);
   // ai: What the block of bare id `id` carries (under toiFor's TOI): 364 bytes into out.
   void block(xfer_id_t id, uint8_t* out) const;
+  // Write complete XFER_BLOCK records for a run of fresh IDs, returning its data count.
+  int blocks(const xfer_id_t* ids, int count, uint8_t* out) const;
 
   uint32_t sourceBlocks() const { return sourceBlocks_; }
   uint32_t cycle() const { return cycle_; }           // ai: data blocks a cycle of the carousel (0 until every source block is made)
@@ -128,8 +146,21 @@ class XferTx {
   // ai: Deferred: the source blocks made by the CPU's workers from here (a thread of their own opening the spill first, where
   // ai: there is no sink); once (a call after the first does nothing). sink: each source block's encoder as it is made, on its
   // ai: worker, let go after (false: stopped, the transfer's fault).
-  using Sink = std::function<bool(uint32_t c, const rq_enc_t* enc)>;
+  using Sink = std::function<bool(uint32_t c, const wh_enc_t* enc)>;
   void makeOnCpu(Sink sink = {});
+  // The threaded web sender can copy solved rows once the in-memory
+  // encoders have been published. Spill and native GPU sinks keep none.
+  int gpuRows(uint32_t c, uint8_t* dst, uint32_t rows, size_t stride) const {
+    if (!made() || c >= sourceBlocks_) return -1;
+    return wh_gpu_rows(enc_[c].get(), dst, rows, stride);
+  }
+#ifdef __EMSCRIPTEN_PTHREADS__
+  // A browser worker needs its parent's event loop to finish starting.
+  // Publish the background transfer only once it can safely be waited on.
+  bool workersStarted() const {
+    return started_.load(std::memory_order_acquire) == workers_.size() + size_t(spillThread_.joinable());
+  }
+#endif
   uint32_t madeCount() const { return made_.load(std::memory_order_acquire); }
   size_t sbSize() const { return size_; }        // ai: 2^sb_log2: source block c starts at c sbSize() in the file
   uint64_t length() const { return length_; }        // ai: the file's bytes
@@ -142,18 +173,14 @@ class XferTx {
   xfer_toi_t headerToi() const;
 
  private:
-  xfer_id_t next();   // ai: the carousel's next data id
-  void seedWith(uint32_t seed);   // ai: each source block's first symbol and the rounds' generator from seed
-  void newRound();    // ai: the next round's order of the source blocks
+  void seedWith(uint32_t seed);   // Set the keys for packet, chunk and slot permutations.
   void make(uint32_t c);   // ai: source block c made (a worker's)
   void writeHeader();      // ai: header_ from hdr_
   void makeAll();          // ai: makeOnCpu's thread: the spill opened, then the workers
   void work();        // ai: a worker: the next source block until none is left, or a failure stops them
-  std::vector<uint32_t> weights() const;   // ai: each source block's visits a cycle (carousel's)
   void buildCarousel();    // ai: the carousel, once every source block is made (frameIds')
-  void warm(xfer_id_t* out, int n);   // ai: a frame's ids before that
   void took(uint32_t c);             // ai: a symbol of source block c named (the spill's count, and its next segment asked for)
-  void writeSegment(uint32_t c, const rq_enc_t* enc, uint64_t n, uint32_t base);   // ai: segment n's symbols from base into its slot
+  void writeSegment(uint32_t c, const wh_enc_t* enc, uint64_t n, uint32_t base);   // ai: segment n's symbols from base into its slot
   void spiller();                    // ai: the spill's thread: segments asked for, in order
 
   XferTx(const uint8_t* data, Reader read, uint64_t length, const std::string& name, int sbLog2, const std::string& spillDir,
@@ -168,27 +195,30 @@ class XferTx {
   std::atomic<uint32_t> cycle_{0};
   std::vector<uint8_t> cvs_;     // ai: every source block's chaining value (two source blocks or more)
   std::vector<size_t> len_;      // ai: a source block's own bytes
-  std::vector<uint32_t> K_;      // ai: RaptorQ source symbols a source block
-  struct EncFree { void operator()(rq_enc_t* e) const; };
-  std::vector<std::unique_ptr<rq_enc_t, EncFree>> enc_;   // ai: a source block's encoder (none where the spill holds its symbols)
+  std::vector<uint32_t> K_;      // ai: Wirehair V3 source symbols a source block
+  std::unique_ptr<wh_plan_t, decltype(&wh_plan_free)> plan_{nullptr, wh_plan_free};
+  struct EncFree { void operator()(wh_enc_t* e) const; };
+  std::vector<std::unique_ptr<wh_enc_t, EncFree>> enc_;   // ai: a source block's encoder (none where the spill holds its symbols)
   std::unique_ptr<XferDesc> desc_;   // ai: a file alone: its description (the session header, its TOI)
   uint8_t root_[32]{}, header_[XFER_PAYLOAD]{};
   xfer_header_t hdr_{};
   bool headed_ = false;   // ai: hdr_ whole (the root and name in)
   // ai: the file's TOI (its description's, writeHeader)
   xfer_toi_t toi_ = 0;
-  // ai: the carousel (Carousel): each source block's key (its symbols' order, esiOf) and the symbols it sent, the round's
-  // ai: place, each source block's weight a round and accumulator, the round's order of the source blocks; the seed, and the rounds'
-  // ai: generator from it (xorshift32)
-  std::vector<uint32_t> key_, w_, acc_, perm_;
-  std::vector<uint64_t> cnt_;
-  uint32_t i_ = 0, max_ = 0, seed_s_ = 0, rs_ = 1;
-  // ai: the control cycle: how many data blocks between control slots, since the last, which control is next
-  uint32_t every_ = 1, since_ = UINT32_MAX, frame_ = 0;   // ai: since_: frames since the last control block (UINT32_MAX: none yet)
+  // A single cursor counts data slots across frame sizes, pauses and passes.
+  uint64_t cursor_ = 0, frame_ = 0;
+  uint32_t rounds_ = 0, tailWeight_ = 0, seed_s_ = 0;
+  uint32_t every_ = 1, since_ = UINT32_MAX;
   // ai: streaming: a source block's slots written before its ready_ is set (the workers'); next_, the next source block a worker takes
   std::unique_ptr<std::atomic<uint8_t>[]> ready_;
   std::atomic<uint32_t> made_{0}, next_{0};
   std::atomic<bool> stop_{false};
+#ifdef __EMSCRIPTEN_PTHREADS__
+  std::atomic<uint32_t> started_{0};
+  void workerStarted() { started_.fetch_add(1, std::memory_order_release); }
+#else
+  void workerStarted() {}
+#endif
   std::vector<std::thread> workers_;
   mutable std::mutex faultMu_;
   std::string fault_;

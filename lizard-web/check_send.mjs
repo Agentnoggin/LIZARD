@@ -95,9 +95,9 @@ const scratch = mkdtempSync(join(tmpdir(), "lizard-send-")), filePath = join(scr
 const fileBytes = new Uint8Array(FILE_BYTES);
 for (let i = 0, v = 7; i < fileBytes.length; i++) { v = (Math.imul(v, 1103515245) + 12345) >>> 0; fileBytes[i] = v >>> 16; }
 writeFileSync(filePath, fileBytes);
-// ai: a file of four source blocks (the last 12,345 B), so the C's sending end makes its transfer on the threaded module's threads (send-worker.mjs Tx, 2026-11-25; a pool of workers, xfer-pool.mjs, from 2026-11-06):
+// ai: a full 64 MiB chunk and a 24 MiB + 12,345 B tail, so the C's sending end makes its transfer on the threaded module's threads (send-worker.mjs Tx, 2026-11-25; a pool of workers, xfer-pool.mjs, from 2026-11-06):
 // ai: every data block read is held to the serial sender's block of that id (the C's on the plain module, sim/ob.mjs Sender, under the page's seed)
-const bigPath = join(scratch, "check-big.bin"), bigBytes = new Uint8Array(3 * 2 ** 24 + 12345);
+const bigPath = join(scratch, "check-big.bin"), bigBytes = new Uint8Array((64 + 24) * 2 ** 20 + 12345);
 for (let i = 0, v = 11; i < bigBytes.length; i++) { v = (Math.imul(v, 1103515245) + 12345) >>> 0; bigBytes[i] = v >>> 16; }
 writeFileSync(bigPath, bigBytes);
 // ai: prose, which the page packs (core/tx/pack.h, the default client's compression): its header is the packed stream's
@@ -127,6 +127,14 @@ let s = null;
 for (let t = 0; t < 50 && !s; t++) { try { const list = await tabs(DEVTOOLS); if (list.length) s = await open(list[0], DEVTOOLS); } catch { await new Promise((r) => setTimeout(r, 200)); } }
 if (!s) { cleanup(); throw new Error("no DevTools session on the local Chrome"); }
 
+// A WebGPU canvas alone does not prove that packet generation ran on it.
+let whUpload = "";
+s.on("Runtime.consoleAPICalled", ({ type, args }) => {
+  const msg = args.map((a) => a.value ?? a.description).join(" ");
+  if (msg.startsWith("sender: Wirehair V3 on WebGPU")) whUpload = msg;
+  if (type === "error" || (GPU && type === "warning")) console.warn(msg.slice(0, 800));
+});
+await s.send("Runtime.enable");
 const M = await initOb();
 // ai: the threaded module for its unpack (engine.cpp lizw_unpack, core/tx/pack.h's), the packed prose read back
 const MT = await (await import("../liblizard/bindings/wasm/dist/lizard-mt.mjs")).default();
@@ -207,18 +215,109 @@ function encoderOf(g) {
 const decoded = (g, r) => `canvas ${g.w} x ${g.h}, picture n = ${r.n}, word ${r.fmt ? `version ${r.fmt.version}` : "not read"}, ${r.seen} blocks verified, ${r.bad} bad`;
 const pageLine = (g) => `  page: ${g.state} | ${JSON.stringify(g.dt)} | ${g.tx.split("\n").slice(0, 3).join(" | ")} | ${g.tx.split("\n").find((l) => l.startsWith("painted ")) ?? "no painted line"} | ${encoderOf(g).line} (#${g.which})`;
 
+// Exercise a tiny device budget without generating a huge file. Reseeding
+// replaces the first spill segments. Request them as soon as start returns,
+// while an incorrectly published spill thread would still be starting.
+async function workerBatch(base64, gpu = false) {
+  const file = new File([Uint8Array.fromBase64(base64)], "check-send.bin");
+  const w = new Worker("./send-worker.mjs", { type: "module" });
+  const call = (type, opts = {}) => new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error("worker stalled at " + type)), 10000);
+    w.onerror = (e) => reject(new Error(e.message));
+    w.onmessage = ({ data: m }) => {
+      if (m.type === "made" && !m.error) return;
+      clearTimeout(timeout);
+      if (m.error || m.type === "error") reject(new Error(m.error ?? m.message));
+      else resolve(m);
+    };
+    w.postMessage({ type, pick: 1, gen: 1, ...opts });
+  });
+  let enc, ref, read;
+  try {
+    const spec = { n: 512, subch: 96, span: 256 }, seed = 198729;
+    await call("prepare", { prep: 1, blob: file, xfer: { name: file.name, gpuBudget: gpu ? 128 << 20 : 1024 } });
+    const { blocksPerFrame } = await call("start", { spec, seed, gap: 0 });
+    const { info } = await call("fountain");
+    if (!gpu) {
+      if (info) throw new Error("ignored the Wirehair row budget");
+      const { buf } = await call("frames", { count: 2, seq: 0 });
+      return { blocksPerFrame, bytes: Array.from(new Uint8Array(buf)) };
+    }
+
+    // Read the scheduler's actual output before the painter. Compare with
+    // the independent CPU refresh rule across changes and all-held frames.
+    const { GpuEncoder } = await import("/liblizard/gpu/encoder.mjs");
+    const { Refresh, Sender, init, idGet, isControlId } = await import("/liblizard/sim/ob.mjs");
+    await init();
+    enc = await GpuEncoder.create();
+    const c = await enc.configure({ spec }), d = enc.device;
+    await enc.setFountain(info, async (first, end) => (await call("fountainRows", { first, end })).rows, () => true);
+    ref = new Sender(new Uint8Array(await file.arrayBuffer()), { name: file.name, seed });
+    const refresh = new Refresh(), count = Math.min(5, c.sub), size = count * blocksPerFrame * 8;
+    refresh.setFormat(spec.subch, blocksPerFrame);
+    read = d.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    let seq = 0;
+    for (const every of [[1,1,1,1,1,1], [3,3,3,3,3,3], null, [1,2,3,4,5,6], null, [1,1,1,1,1,1]]) {
+      if (every) {
+        refresh.setEvery(every);
+        w.postMessage({ type: "refresh", gen: 1, every });
+      }
+      const { buf, pattern, data } = await call("frames", { count, seq, fountain: true });
+      if (buf.byteLength !== count * 64 || !!pattern !== !!every) throw new Error("unexpected schedule upload");
+      enc.encode(0, 0, new Uint8Array(buf), count, c, seq & 3, false, true, pattern);
+      const cmd = d.createCommandEncoder();
+      cmd.copyBufferToBuffer(c.whIds, 0, read, 0, size);
+      d.queue.submit([cmd.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      const got = new Uint8Array(read.getMappedRange());
+      for (let f = 0; f < count; ++f, ++seq) {
+        const { ids, fresh } = refresh.next(seq, blocksPerFrame, (n) => ref.frameIds(n));
+        let n = 0;
+        for (let i = 0; i < ids.length; ++i) {
+          if (idGet(got, (f * blocksPerFrame + i) * 8) !== ids[i]) throw new Error("wrong ID at frame " + seq + ", slot " + i);
+          if (fresh[i] && !isControlId(ids[i])) ++n;
+        }
+        if (n !== data[f]) throw new Error("wrong data count at frame " + seq);
+      }
+      read.unmap();
+    }
+    if (enc.error) throw new Error(enc.error);
+    return seq * blocksPerFrame;
+  } finally { read?.destroy(); ref?.free(); enc?.destroy(); w.terminate(); }
+}
+
 const faults = [];
 // ai: 496 (version 31, an odd version, 60 blocks under the default senders' layout): set as the slider sets it (488, version 61 of
 // ai: the 8-sub-channel ladder, from 2026-10-01 to 2026-10-29)
 for (const c of [{ subch: 96 }, { subch: 64 }, { subch: 496 }, { subch: 96, file: true }, { subch: 96, file: true, big: true }, { subch: 96, file: true, prose: true }, { subch: 96, file: true, bundle: "files" }, { subch: 96, file: true, bundle: "folder" }, { subch: "default" }, { subch: 480, margin: 20 }, { subch: 272, codes: 2 }, { subch: 272, codes: 2, spacing: 4 }, { subch: 272, codes: 2, spacing: 44, respacing: 8 }, { subch: 480, midStream: true }]) {
   const codes = c.codes ?? 1;
   const bun = c.bundle ? BUNDLES[c.bundle] : null;
-  let name = `${c.subch === "default" ? "the page's default" : `${c.subch} sub-channels`}${bun ? `, ${bun.made.name} (${bun.made.files} files, ${bun.bytes.length} B)` : c.big ? `, a ${bigBytes.length} B file of 4 source blocks` : c.prose ? `, ${proseBytes.length} B of prose, packed` : c.file ? `, a ${FILE_BYTES} B file` : ", test stream"}${c.margin !== undefined ? `, margin ${c.margin}` : ""}${c.spacing !== undefined ? `, spacing ${c.spacing}` : ""}`;
-  await navigate(s, `http://127.0.0.1:${HTTP}/lizard-web/${process.env.APP ? "app/" : ""}send.html?${c.subch === "default" ? `fps=${FPS}&payload=test&auto` : `subch=${c.subch}&fps=${FPS}${c.file ? "&payload=file" : "&payload=test&auto"}`}${codes > 1 ? `&codes=${codes}` : ""}${c.margin !== undefined ? `&margin=${c.margin}` : ""}${c.spacing !== undefined ? `&spacing=${c.spacing}` : ""}${GPU ? "&enc=gpu" : ""}`);
+  let name = `${c.subch === "default" ? "the page's default" : `${c.subch} sub-channels`}${bun ? `, ${bun.made.name} (${bun.made.files} files, ${bun.bytes.length} B)` : c.big ? `, a ${bigBytes.length} B file of 2 source blocks` : c.prose ? `, ${proseBytes.length} B of prose, packed` : c.file ? `, a ${FILE_BYTES} B file` : ", test stream"}${c.margin !== undefined ? `, margin ${c.margin}` : ""}${c.spacing !== undefined ? `, spacing ${c.spacing}` : ""}`;
+  whUpload = "";
+  await navigate(s, `http://127.0.0.1:${HTTP}/lizard-web/${process.env.APP ? "app/" : ""}send.html?${c.subch === "default" ? `fps=${FPS}&payload=test&auto` : `subch=${c.subch}&fps=${FPS}${c.file ? "&payload=file&seed=198729" : "&payload=test&auto"}`}${codes > 1 ? `&codes=${codes}` : ""}${c.margin !== undefined ? `&margin=${c.margin}` : ""}${c.spacing !== undefined ? `&spacing=${c.spacing}` : ""}${GPU ? "&enc=gpu" : ""}`);
   if (c.file) {
     // ai: The file picked as a user picks one: into the file input, then the start button.
     const doc = await s.send("DOM.getDocument"), { nodeId } = await s.send("DOM.querySelector", { nodeId: doc.root.nodeId, selector: bun?.input ?? "#file" });
     await s.send("DOM.setFileInputFiles", { nodeId, files: bun?.paths ?? [c.big ? bigPath : c.prose ? prosePath : filePath] });
+    if (!process.env.APP && !c.big && !c.prose && !bun) {
+      if (GPU) {
+        const checked = await evaluate(s, `(${workerBatch.toString()})("${Buffer.from(fileBytes).toString("base64")}", true)`);
+        console.log("WebGPU schedule matched the CPU across refresh changes in " + checked + " slots");
+      }
+      const { blocksPerFrame, bytes } = await evaluate(s, `(${workerBatch.toString()})("${Buffer.from(fileBytes).toString("base64")}")`);
+      const ref = new Sender(fileBytes, { name: "check-send.bin", seed: 198729 });
+      const expected = new Uint8Array(2 * blocksPerFrame * BLOCK);
+      for (let f = 0; f < 2; f++) {
+        const ids = ref.frameIds(blocksPerFrame);
+        ids.forEach((id, i) => {
+          const off = (f * blocksPerFrame + i) * BLOCK;
+          idPut(expected, off, id, ref.toiFor(id));
+          ref.block(id, expected.subarray(off + ID_BYTES, off + BLOCK));
+        });
+      }
+      ref.free();
+      if (bytes.length !== expected.length || expected.some((v, i) => v !== bytes[i])) faults.push("the over-budget sender's first two frames differ from the CPU reference");
+    }
     // ai: the pick's ready line under the upload's card (#choice, 2026-11-06; the column's #state before), a bundle's
     // ai: naming its files (a folder's change event comes once Chrome has listed it)
     // ai: the card's head, the count and the size of what goes (2026-11-07; a line under the card named it before)
@@ -282,25 +381,29 @@ for (const c of [{ subch: 96 }, { subch: 64 }, { subch: 496 }, { subch: 96, file
   console.log(`${name}: canvas ${g.w} x ${g.h}, picture n = ${r.n} (want ${N_FOR(subch)}), word ${r.fmt ? `version ${r.fmt.version}, clock ${r.fmt.fps} / ${r.fmt.delay}` : "not read"}, ${r.seen} blocks verified, ${r.bad} bad${c.file ? `; ${frames} frames read, ${blocks} blocks, header ${header ? `${header.name}, ${header.length} B, root ${header.root.slice(0, 16)}...` : "not read"}` : ""}`);
   const enc = encoderOf(g);
   console.log(pageLine(g));
+  if (whUpload) console.log("  " + whUpload);
+  if (!!whUpload !== (GPU && !!c.file)) faults.push(`${name}: unexpected Wirehair packet backend (${whUpload || "worker"})`);
   if (!enc.ok) faults.push(`${name}: the encoder is not the one asked for: ${enc.line}, read off #${g.which}`);
   if (!wordOk) faults.push(`${name}: the word is not version ${v} at ${FPS} fps`);
   if (!blocksOk) faults.push(`${name}: ${r.seen} blocks, ${r.bad} bad`);
   if (r.n !== N_FOR(subch)) faults.push(`${name}: registered at n = ${r.n}`);
   if (!stateOk) faults.push(`${name}: the block says ${JSON.stringify(g.dt)}${g.state ? `, the state line "${g.state}"` : ""}`);
-  if (c.big) {
+  if (c.file && !g.tx.includes("of 2^26,")) faults.push(`${name}: expected 64 MiB chunk geometry`);
+  if (c.file && !c.prose) {
     // ai: the file's data blocks alone (under the TOI its description lists it by)
     // ai: the serial sender (the C on the plain module, every source block made before its first frame) under the page's
     // ai: seed (its readout's), its frames until every id read is among them: a block's bytes are its id's whatever the frame
-    const seed = +(/seed (\d+)/.exec(g.tx)?.[1] ?? NaN), data = read.filter((b) => !isControlId(b.id) && b.toi === fileTag), want = new Map(data.map((b) => [b.id, null]));
-    const ref = new Sender(bigBytes, { name: "check-big.bin", seed }), x = new Uint8Array(PAYLOAD);
-    for (let f = 0, left = want.size; left && f < 200000; f++) for (const id of ref.frameIds(64)) if (want.get(id) === null) { want.set(id, ref.block(id, new Uint8Array(PAYLOAD))); left--; }
-    const sourceBlocks = new Set(data.map((b) => idSbn(b.id))), differ = data.filter((b) => { const r = want.get(b.id); return !r || b.bytes.some((v, i) => v !== r[i]); }).length;
+    const seed = +(/seed (\d+)/.exec(g.tx)?.[1] ?? NaN), data = read.filter((b) => !isControlId(b.id) && b.toi === fileTag);
+    const expected = new Map(data.map((b) => [b.id, null]));
+    const ref = new Sender(want.bytes, { name: want.name, seed });
+    for (let f = 0, left = expected.size; left && f < 200000; f++) for (const id of ref.frameIds(64)) if (expected.get(id) === null) { expected.set(id, ref.block(id, new Uint8Array(PAYLOAD))); left--; }
+    const sourceBlocks = new Set(data.map((b) => idSbn(b.id))), differ = data.filter((b) => { const r = expected.get(b.id); return !r || b.bytes.some((v, i) => v !== r[i]); }).length;
     ref.free();
-    console.log(`  the pool's blocks: ${data.length} data blocks of ${sourceBlocks.size} source blocks held to the serial sender's, ${differ} differ`);
-    if (!data.length || sourceBlocks.size < 2 || differ) faults.push(`${name}: ${data.length} data blocks of ${sourceBlocks.size} source blocks read, ${differ} not the serial sender's`);
+    console.log(`  Wirehair V3: ${data.length} data blocks of ${sourceBlocks.size} source blocks held to the serial sender's, ${differ} differ`);
+    if (!data.length || (c.big && sourceBlocks.size < 2) || differ) faults.push(`${name}: ${data.length} data blocks of ${sourceBlocks.size} source blocks read, ${differ} not the serial sender's`);
   }
   if (c.prose && !packedOk) faults.push(`${name}: the prose's packed stream (the C's pack) not read back to the prose`);
-  if (!headerOk) faults.push(`${name}: the header read is not the file's (want ${sent.name}, ${sent.bytes.length} B, root ${root.slice(0, 16)}..., compression ${sent.compression})`);
+  if (!headerOk) faults.push(`${name}: incorrect or missing session header for ${want.name}`);
   // ai: Two codes: the right half read on its own as well, its word the same, its blocks verified and none of its ids
   // ai: the left's (the page gives the second symbol the frame's next blocksPerFrame ids).
   if (codes > 1) {

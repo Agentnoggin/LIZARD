@@ -1,6 +1,6 @@
 // ai: The app's sender off the phone (2026-10-01):
 // ai:   tx_check ids <file> <frames> <blocks a frame> <out> [seed]   the sending end's ids and blocks, frame after frame
-// ai:       (the ids, 12 bytes: the bare id and the 48-bit TOI, little-endian, then a reserved byte; then each block's 460
+// ai:       (the ids, 12 bytes: the 48-bit bare ID and 48-bit TOI, little-endian, followed by each block's 364
 // ai:       bytes) under the carousel's seed (1 unless given), held byte for byte to gen/xfer_tx_ref.mjs's (the wasm build
 // ai:       of the same C)
 // ai:   tx_check paint <file | -> <subch> [frames] [threads] [store dir]   frames painted by the Sender (core/tx), each
@@ -75,10 +75,10 @@
 // ai:       GpuPainter::submit): the test stream's frames painted GpuPainter::FLIGHTS at a time, nothing waited for
 // ai:       between, then painted again one encode at a time and waited for: every ring frame byte-equal (6 encodes of 8
 // ai:       unless given; LIZ_SPAN, LIZ_CODES as paint's). Exit 1 on a fault
-// ai:   tx_check rqcheck <file | <MiB>m> [frames] [blocks a frame]   the sender's blocks on the GPU (2026-11-16,
+// ai:   tx_check whcheck <file | <MiB>m> [frames] [blocks a frame] [sb_log2]   the sender's blocks on the GPU (2026-11-16,
 // ai:       tx/gpu_stream.h) held to the CPU's: the stream's self-test, a file (or that many MiB of seeded random bytes)
 // ai:       solved by the CPU's workers and its source blocks handed up (timed), then frames of the carousel's ids (60 of 248
-// ai:       unless given) and chosen ones (each source block's first 300 source symbols, its last, K, K + 1, 2^24 - 1) made on
+// ai:       unless given) and chosen ones (each source block's first 300 source symbols, its last, K, K + 1, 2^32 - 1) made on
 // ai:       the device and read back, every payload byte-equal to XferTx::block's (a reference transfer's encoders); frames
 // ai:       0 the making alone, no reference. LIZ_VK_DEVICE the device. Exit 1 on a fault
 #include <fcntl.h>
@@ -105,6 +105,7 @@
 
 #include "codec.h"
 #include "gpu_stream.h"
+#include "gpu_schedule.h"
 #include "gpu_painter.h"
 #include "json.hpp"
 #include "lizfile.h"
@@ -150,6 +151,106 @@ std::vector<uint8_t> testBlocks(int count, int blocks) {
     stream_fill(static_cast<xfer_id_t>(t), o + XFER_ID_BYTES, XFER_PAYLOAD);
   }
   return b;
+}
+
+// Compare complete GPU packets against the serial path. State must survive
+// split submissions, changes in refresh delays and frames with no new slots.
+bool checkGpuSchedule(wg::Device& dev, GpuStream& stream, XferTx& tx, XferTx& ref, int slots) {
+  constexpr uint32_t maxFrames = 13, stride = 384;
+  GpuSchedule schedule(dev, assets(), slots, maxFrames);
+  const auto bytes = uint64_t(slots) * maxFrames * stride;
+  auto out = dev.createBuffer(bytes, wg::STORAGE | wg::COPY_SRC, "schedule output", false);
+  auto read = dev.createBuffer(bytes, wg::MAP_READ | wg::COPY_DST, "schedule readback", false);
+  std::vector<uint8_t> held(slots), want(XFER_BLOCK);
+  std::vector<xfer_id_t> prev(slots), fresh(slots), ids(slots * maxFrames);
+  std::vector<PacketFrame> batch(maxFrames);
+  // Exercise the actual transition from warm-up to held session headers.
+  {
+    auto enc = dev.encoder();
+    enc.beginComputePass();
+    schedule.headers(enc, tx, out, 1);
+    enc.endPass();
+    enc.copyBufferToBuffer(*out, 0, *read, 0, slots * stride);
+    dev.submit(enc)->wait();
+    const auto* got = dev.read(*read, 0, slots * stride);
+    std::fill(prev.begin(), prev.end(), XFER_ID_HEADER);
+    ref.blocks(prev.data(), 1, want.data());
+    for (int i = 0; i < slots; ++i)
+      if (std::memcmp(got + i * stride, want.data(), XFER_BLOCK)) return false;
+  }
+  uint32_t checked = 0;
+  for (bool test : {false, true}) {
+    uint64_t seq = test ? 0 : 1, base = 0x1234fffffff0ull;
+    constexpr xfer_toi_t object = 0xfedcba987654ull;
+    for (int mode : {1, 0, 2, 0}) {
+      std::vector<int> delays(slots);
+      for (int i = 0; i < slots; ++i) delays[i] = mode == 0 ? 1 : mode == 1 ? i % refresh::MAX + 1 : 3;
+      auto layout = std::make_shared<RefreshLayout>(delays, 1);
+      for (uint32_t count : {1u, maxFrames, 4u}) {
+        for (uint32_t f = 0; f < count; ++f, ++seq) {
+          int n = refresh::held(delays.data(), slots, slots, seq, seq != 0, held.data());
+          uint32_t mask;
+          if (layout->fresh(seq, seq != 0, mask) != uint32_t(n)) return false;
+          batch[f] = test ? PacketFrame::test(base, object, n) : tx.reserveFrame(n);
+          if (layout->delays > 1) batch[f].due = mask;
+          if (test) for (int i = 0; i < n; ++i) fresh[i] = base++;
+          else if (n) ref.frameIds(fresh.data(), n);
+          for (int i = 0, j = 0; i < slots; ++i) {
+            if (!held[i]) prev[i] = fresh[j++];
+            ids[f * slots + i] = prev[i];
+          }
+        }
+        const uint32_t n = count * slots, step = test ? uint32_t(XFER_ID_BYTES) : stride;
+        auto enc = dev.encoder();
+        enc.beginComputePass();
+        schedule.record(enc, layout, batch.data(), count, test ? out : nullptr);
+        if (!test) stream.blocks(enc, out, schedule.ids(), n, tx);
+        enc.endPass();
+        enc.copyBufferToBuffer(*out, 0, *read, 0, n * step);
+        dev.submit(enc)->wait();
+        const auto* got = dev.read(*read, 0, n * step);
+        for (uint32_t i = 0; i < n; ++i) {
+          xfer_id_put(want.data(), ids[i]);
+          xfer_toi_put(want.data(), test ? object : ref.toiFor(ids[i]));
+          if (!test) ref.block(ids[i], want.data() + XFER_ID_BYTES);
+          if (std::memcmp(want.data(), got + i * step, test ? XFER_ID_BYTES : XFER_BLOCK)) {
+            printf("schedule differs at slot %u, mode %d, test %d, expected %llx got %llx\n",
+                   i, mode, int(test), (unsigned long long)ids[i], (unsigned long long)xfer_id_get(got + i * step));
+            return false;
+          }
+          ++checked;
+        }
+      }
+    }
+  }
+  // Seek directly across the 32-bit pass boundary, including carry into
+  // the high word of either the full-chunk or short-chunk visit counter.
+  auto all = std::make_shared<RefreshLayout>(std::vector<int>(slots, 1), 1);
+  for (uint32_t count : {1u, 2u, 3u, 17u, 65535u}) {
+    auto& p = batch.front();
+    p = {};
+    p.roundLo = p.tailLo = UINT32_MAX - 2;
+    p.roundHi = 7; p.tailHi = 3;
+    p.full = count - 1;
+    p.rounds = count > 17 ? 360 : 184366;
+    p.weight = count == 1 ? p.rounds : p.rounds / 2;
+    p.phase = p.rounds - 1; p.offset = p.full;
+    p.seed = tx.seed(); p.frame = UINT32_MAX;
+    p.data = p.fresh = slots; p.toi = 0xfedcba98u;
+    auto enc = dev.encoder();
+    enc.beginComputePass();
+    schedule.record(enc, all, batch.data(), 1);
+    enc.endPass();
+    enc.copyBufferToBuffer(*schedule.ids(), 0, *read, 0, 8 * slots);
+    dev.submit(enc)->wait();
+    const auto* got = dev.read(*read, 0, 8 * slots);
+    for (int i = 0; i < slots; ++i) {
+      const auto id = p.id(i);
+      if (xfer_id_get(got + 8 * i) != id || xfer_id_sbn(id) >= count) return false;
+    }
+  }
+  printf("GPU schedule: %u file packets and test headers matched, including held slots\n", checked);
+  return true;
 }
 }  // namespace
 
@@ -412,7 +513,7 @@ int main(int argc, char** argv) {
         flush();
       } else {
         cumFwd.push_back(fwd); cumCtl.push_back(ctl);
-        // ai: each picture taken in whole, its solves back, before the next: a source block a solve at K left short (RaptorQ
+        // ai: each picture taken in whole, its solves back, before the next: a source block a solve at K left short (Wirehair V3
         // ai: wanting K + 1) is completed, and the file's doneAt stamped, within its picture, not when a busy solver returned
         // ai: while the producer ran on (the receiver stamps a fed-on source block at its recovery, xfer_rx_core.cpp recovered)
         rx.drain();
@@ -513,7 +614,7 @@ int main(int argc, char** argv) {
     printf(apart ? "FAIL\n" : "ok\n");
     return apart ? 1 : 0;
   }
-  if (mode == "rqcheck" && argc >= 3) {
+  if (mode == "whcheck" && argc >= 3) {
     const std::string src = argv[2];
     std::vector<uint8_t> rnd;
     std::unique_ptr<Mapped> m;
@@ -531,9 +632,10 @@ int main(int argc, char** argv) {
       len = m->n;
     }
     const int frames = argc >= 4 ? atoi(argv[3]) : 60, BPF = argc >= 5 ? atoi(argv[4]) : 248;
-    XferTx x(data, len, "f.bin", -1, "", {}, true);
+    const int sbLog2 = argc >= 6 ? atoi(argv[5]) : -1;
+    XferTx x(data, len, "f.bin", sbLog2, "", {}, true);
     const uint32_t C = x.sourceBlocks();
-    printf("rqcheck: %zu B, %u source blocks of %zu B, %u controls\n", len, C, x.sbSize(), x.controls());
+    printf("whcheck: %zu B, %u source blocks of %zu B, %u controls\n", len, C, x.sbSize(), x.controls());
     const char* want = getenv("LIZ_VK_DEVICE");
     auto dev = wg::Device::create(want ? want : "", false, [](const std::string& s) { fprintf(stderr, "%s\n", s.c_str()); });
     printf("device: %s\n", dev->name.c_str());
@@ -545,22 +647,23 @@ int main(int argc, char** argv) {
     // ai: the CPU's workers solving, each source block copied up by its worker on the device's second queue
     double t0 = nowMs();
     GpuStream* sp = st.get();
-    x.makeOnCpu([sp](uint32_t c, const rq_enc_t* e) { return sp->put(c, e); });
+    x.makeOnCpu([sp](uint32_t c, const wh_enc_t* e) { return sp->put(c, e); });
     x.waitMade();
     if (!x.fault().empty() || !st->done()) { printf("FAIL: %s\n", x.fault().empty() ? "source blocks missing on the device" : x.fault().c_str()); return 1; }
     printf("every source block solved and on the device in %.0f ms\n", nowMs() - t0);
     if (!frames) { printf("timed alone (frames 0: no reference, nothing compared)\n"); return 0; }
     t0 = nowMs();
-    XferTx ref(data, len, "f.bin", -1, "");
+    XferTx ref(data, len, "f.bin", sbLog2, "");
     ref.reseed(x.seed());   // ai: the same TOIs (the seed's)
     ref.waitMade();
     printf("the CPU's encoders made in %.0f ms (the reference)\n", nowMs() - t0);
+    if (!checkGpuSchedule(*dev, *st, x, ref, BPF)) return 1;
     // ai: the carousel's frames, then the chosen ids
     std::vector<xfer_id_t> chosen;
     for (uint32_t c = 0; c < C; c++) {
-      const uint32_t K = rq_symbols(x.sbBytes(c), XFER_PAYLOAD);
+      const uint32_t K = xfer_symbols(x.sbBytes(c));
       for (uint32_t k = 0; k < std::min<uint32_t>(300, K); k++) chosen.push_back(xfer_id(c, k));
-      for (uint32_t s : {K - 1, K, K + 1, (1u << 24) - 1}) chosen.push_back(xfer_id(c, s));
+      for (uint32_t s : {K - 1, K, K + 1, 0xffffffu, 0x1000000u, 0x80000000u, UINT32_MAX}) chosen.push_back(xfer_id(c, s));
     }
     std::vector<xfer_id_t> ids(BPF), data_;
     std::vector<uint8_t> got, refb(XFER_PAYLOAD);
@@ -1020,7 +1123,7 @@ int main(int argc, char** argv) {
   if (mode == "pace" && argc >= 3) {
     const int subch = atoi(argv[2]), secs = argc > 3 ? atoi(argv[3]) : 10, fps = argc > 4 ? atoi(argv[4]) : 60, codes = argc > 5 ? atoi(argv[5]) : 1;
     // ai: LIZ_PACE_FILE=<file>: a file sent in place of the test stream (2026-11-16), the process's CPU said: until every
-    // ai: source block is made (from the configure), then a frame (LIZ_TX_RQ=cpu the CPU's encoders, else the GPU's); the test
+    // ai: source block is made (from the configure), then a frame (LIZ_TX_FOUNTAIN=cpu the CPU's encoders, else the GPU's); the test
 // ai: stream's a frame from 2 s on (the painting alone)
     const char* pf = getenv("LIZ_PACE_FILE");
     std::unique_ptr<Mapped> pm;

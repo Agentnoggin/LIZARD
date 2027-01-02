@@ -8,7 +8,7 @@
 // sender started again (its seed the same, or another), two senders of one description pooled (another name another object), and a finished file's
 // release. Laps is the airtime from the join over one cycle of the file's blocks. About 10 s.
 //   node test/xfer_rig.mjs
-import { init as initOb, Sender, blake3, hex, PAYLOAD, BLOCK, ID_BYTES, isControlId, idSbn, idEsi, idGet } from "../sim/ob.mjs";
+import { init as initOb, Sender, blake3, hex, PAYLOAD, BLOCK, ID_BYTES, isControlId, idSbn, idEsi, idGet, idOf, idPut, toiGet } from "../sim/ob.mjs";
 
 const M = await initOb();
 let fails = 0;
@@ -16,7 +16,30 @@ const say = (ok, line) => { if (!ok) fails++; console.log(`${ok ? "ok  " : "FAIL
 const rand = (n, seed) => { const a = new Uint8Array(n); let s = seed >>> 0 || 1; for (let i = 0; i < n; i++) { s = (Math.imul(s, 1103515245) + 12345) >>> 0; a[i] = s >>> 16; } return a; };
 const cstr = (s) => { const n = M.lengthBytesUTF8(s) + 1, p = M._malloc(n); M.stringToUTF8(s, p, n); return p; };
 
-// ai: a receiver: dir null in memory, else a folder store under dir (liz_store); frame(blocks) one frame's 472-byte
+{
+  const packet = new Uint8Array(BLOCK);
+  idPut(packet, 0, idOf(0x9a12, 0xbc345678), 0xfedcba987654);
+  say(hex(packet.subarray(0, ID_BYTES)) === "785634bc129a547698badcfe" &&
+      idGet(packet) === 0x9a12bc345678 && toiGet(packet) === 0xfedcba987654, "wire header with all 12 bytes occupied");
+  idPut(packet, 0, idOf(65534, 0xffffffff), 0xffffffffffff);
+  say(idSbn(idGet(packet)) === 65534 && idEsi(idGet(packet)) === 0xffffffff &&
+      toiGet(packet) === 0xffffffffffff, "highest data ID and TOI");
+}
+
+// Check two complete cycles of the schedule, independent of frame shuffle
+// and control slots. At 256 KiB a full chunk has 721 packets. A half chunk
+// has 361 and gets 372 visits after normalizing both chunks' loss margins.
+for (const [tail, visits] of [[1, 64], [1 << 17, 372], [1 << 18, 721]]) {
+  const tx = new Sender(new Uint8Array(2 * (1 << 18) + tail), { sbLog2: 18, seed: 17 });
+  const cycle = 2 * 721 + visits;
+  const counts = [0, 0, 0];
+  for (let i = 0; i < 2 * cycle; i++) counts[idSbn(tx.frameIds(1)[0])]++;
+  say(tx.info.cycle === cycle && counts[0] === 1442 && counts[1] === 1442 && counts[2] === 2 * visits,
+    `two cycles with ${tail} final bytes, visits ${counts}`);
+  tx.free();
+}
+
+// ai: a receiver: dir null in memory, else a folder store under dir (liz_store); frame(blocks) one frame's 376-byte
 // ai: blocks; progress (liz_progress, 80 bytes); data the file (memory) once done
 let folders = 0;
 function receiver(dir = null) {
@@ -88,7 +111,7 @@ run("12 source blocks, as many as a frame's blocks, outer 25% lost", { length: 1
 run("10 MB", { length: 10e6 });
 run("10 MB, 40% lost", { length: 10e6, loss: 0.4 });
 for (let k = 0; k < 10; k++) run(`200 KB, 20% lost, seed ${k}`, { length: 200000 + k, log2: 16, loss: 0.2 });
-// ai: joined after the first cycle, so repair blocks only: RaptorQ then wants a block or two past K now and again
+// ai: joined after the first cycle, so repair blocks only: Wirehair V3 then wants a block or two past K now and again
 run("41 source blocks of 1 KiB, repair blocks only", { length: 40 * 1024 + 100, log2: 10, join: 100 });
 for (let k = 0; k < 5; k++) run(`400 KB in 16 KiB source blocks, repair blocks only, seed ${k}`, { length: 400000 + 37 * k, log2: 14, join: 80 });
 

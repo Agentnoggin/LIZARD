@@ -1,8 +1,8 @@
 /* ai: liblizard: the LIZARD code as a library (2026-10-03): the C (NEON on arm64) and the GPU through Vulkan (Metal on macOS) behind one
  * ai: portable API, with no UI. A luminance-only animated barcode: a frame is a grey picture whose FFT
- * ai: coefficients carry blocks of 376 bytes (a 12-byte id: its source block and symbol in 40 bits, then its object's
- * ai: 48-bit TOI and a reserved byte; and 364 of payload, each block under a CRC-64), inside a
- * ai: border that says what is inside; a file goes as a fountain-coded transfer verified by its BLAKE3 root.
+ * coefficients carry blocks of 376 bytes. Each block has a 12-byte header (32-bit Wirehair
+ * packet ID, 16-bit source block and 48-bit TOI) and 364 bytes of payload. A CRC-64 protects
+ * each block. A border describes the frame. BLAKE3 verifies the fountain-coded file.
  * ai:
  * ai: Layers, each usable alone:
  * ai:   1. format arithmetic: a format's geometry, the room it needs, the largest that fits a room;
@@ -62,8 +62,7 @@ enum {
 
 enum {
   LIZ_BLOCK = 376,         /* ai: a block: the id and the payload (the codec adds its CRC-64, 8 bytes) */
-  LIZ_ID_BYTES = 12,       /* ai: the id, 96 bits: bytes 0 to 4 its 16-bit source block over its 24-bit symbol, 5 to 10 the
-                            * ai: object's 48-bit TOI, both little-endian, byte 11 reserved (0) (src/xfer.h) */
+  LIZ_ID_BYTES = 12,       /* Little-endian packet ID (0..3), source block (4..5) and TOI (6..11). */
   LIZ_PAYLOAD = 364,
   LIZ_MIN_BLOCKS = 1,      /* ai: the smallest format's size (16 sub-channels, two blocks a symbol) */
   LIZ_MAX_BLOCKS = 96,     /* ai: the largest size (1,536 sub-channels), the word's last version (src/fmt.h OB_FMT_VERSION_MAX) */
@@ -199,7 +198,7 @@ LIZ_API int liz_decode(liz_decoder *d, const uint8_t *px, int w, int h, int stri
  * ai: how many (1 or 2). */
 LIZ_API int liz_layout_rects(int w, int h, int layout, int rect[2][4]);
 
-/* ai: the test stream's payload for an id (BLAKE3 of its low five bytes, the source block and symbol; the TOI no part):
+/* ai: the test stream's payload for an id (BLAKE3 of its low six bytes, the source block and symbol; the TOI no part):
  * ai: the reference tools' test stream, no part of the format; a receiver that knows it judges a frame of it by its bytes */
 LIZ_API void liz_stream_fill(uint64_t id, uint8_t payload[LIZ_PAYLOAD]);
 
@@ -215,7 +214,7 @@ enum { LIZ_TX_COPY = 1, LIZ_TX_ZSTD = 2 };
  * ai: source block starts the schedule level. The file's TOI is its description's (src/xfer.h xfer_toi_of); the session
  * ai: header's is drawn from the send's seed. */
 LIZ_API liz_tx *liz_tx_new(const uint8_t *data, size_t length, const char *name, int flags);
-/* ai: liz_tx_new in source blocks of 2^sb_log2 bytes (10 to 24) in place of xfer_sb_log2_for's for the length (16 MiB
+/* ai: liz_tx_new in source blocks of 2^sb_log2 bytes (10 to 26) in place of xfer_sb_log2_for's for the length (64 MiB
  * ai: for every file the format carries): a sender's choice, the session header saying it (a test's smaller source
  * ai: blocks, the web sender's ?chunk=). */
 LIZ_API liz_tx *liz_tx_new_sized(const uint8_t *data, size_t length, const char *name, int flags, int sb_log2);
@@ -252,7 +251,7 @@ LIZ_API int liz_tx_next(liz_tx *t, int n, uint8_t *blocks);
 typedef struct {
   int test;              /* ai: the test stream */
   uint64_t length;       /* ai: the file's bytes */
-  uint32_t source_blocks;       /* ai: its source blocks (16 MiB each, xfer_sb_log2_for; a file to 65,535 of them, about 1 TiB) */
+  uint32_t source_blocks;       /* ai: source blocks (64 MiB by default, up to 16,384 at that size within the 40-bit file length) */
   uint32_t cycle;          /* ai: data blocks a cycle of the schedule (0 until every source block is made, behind liz_tx_new) */
   uint8_t root[32];      /* ai: BLAKE3 of the file (b3sum's) */
   uint32_t seed;         /* ai: the schedule's seed in use (liz_tx_seed's, else the random one) */
@@ -266,7 +265,7 @@ typedef struct liz_rx liz_rx;
  * ai: file's session header arrives, and across receivers on the same folder: its own session header read again resumes it from the
  * ai: blocks already held. Opening the folder keeps those transfers and removes anything else under it. max_bytes
  * ai: (memory only, 0 no cap) bounds the stored blocks and the file together, which peak near twice the file's size
- * ai: (its bytes and every source block's blocks before it solves); a source block's solve, about 36 MB at 16 MiB, is
+ * ai: (its bytes and every source block's blocks before it solves); a source block's solve, about 155 MiB at 64 MiB, is
  * ai: outside it. A store that cannot hold a transfer (over the cap, a write refused, a disk
  * ai: full) ends it: never done, its reason in LIZ_META_ERROR, until a new file's session header begins afresh. */
 typedef struct {
@@ -283,7 +282,7 @@ typedef struct {
   int seen, bad, judged, fresh, test;
 } liz_verdict;
 /* ai: One frame's verified blocks, as liz_decode packed them (of both of a frame's regions, one call each or one
- * ai: together). A source block completed by them is solved and checked inside the call (tens of ms for 16 MiB). */
+ * ai: together). A source block completed by them is solved and checked inside the call. */
 LIZ_API int liz_rx_frame(liz_rx *r, const uint8_t *verified, int count, liz_verdict *out);
 
 typedef struct {
@@ -301,7 +300,7 @@ typedef struct {
   uint64_t forwarded;    /* ai: blocks the judge passed on to the transfer (session headers in, repeats out) */
   uint64_t done_at;      /* ai: forwarded when the file was whole (0 before) */
   uint32_t refused;      /* ai: session headers refused (a description that does not read) */
-  uint32_t over;         /* ai: source blocks RaptorQ wanted a symbol more than K for */
+  uint32_t over;         /* ai: source blocks Wirehair V3 wanted a symbol more than K for */
 } liz_progress;
 LIZ_API int liz_rx_progress(liz_rx *r, liz_progress *out);
 /* ai: each source block's state into per (at most cap): 0 to 99 the share in, 255

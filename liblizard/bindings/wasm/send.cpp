@@ -5,8 +5,8 @@
 // ai: between requests, so the collector takes each slice's buffer; no module thread waits on the sender's own worker,
 // ai: which may itself be waiting on those threads). It is packed where that pays (core/tx/pack.h, the
 // ai: default client's: the stream written to a folder of its own under /opfs/lizard-send through WasmFS's OPFS backend,
-// ai: and read back from there), and the transfer's spill (core/tx/xfer_tx.h: no source block's encoder kept, its
-// ai: symbols in one file) goes in the same folder: memory is a source block a thread, whatever the file's size. Where the
+// and read back from there). For WebGPU keep the solved encoders within the page's row budget. Otherwise
+// spill the symbols to the same folder (one source block a thread). Where the
 // ai: origin keeps no files the folder is WasmFS's memory (/tmp/lizard-send) and nothing spills (every encoder kept).
 // ai: All of it runs on a thread of its own (lizw_prepare), so the sender's worker goes on taking messages: a cancel
 // ai: (lizw_prep_cancel) stops the pack at its next round of frames and the hash at its next source block.
@@ -14,7 +14,10 @@
 #include <emscripten.h>
 #include <emscripten/threading.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstring>
 #include <cstddef>
 #include <mutex>
 #include <chrono>
@@ -26,7 +29,9 @@
 
 #include "lizard.h"
 #include "pack.h"
-#include "xfer_tx.h"
+#include "send_plan.h"
+#include "../../api/api.hpp"
+#include "../../api/tx.hpp"
 
 namespace fs = std::filesystem;
 
@@ -45,12 +50,39 @@ struct Slot {
 };
 static_assert(offsetof(Slot, off) == 8 && offsetof(Slot, n) == 16 && offsetof(Slot, into) == 20 && offsetof(Slot, got) == 24, "blob-reader.mjs's offsets");
 
+// Same storage layout as the native GpuStream. The last row is the
+// session header. Only the last chunk can require a second sampler table.
+constexpr uint32_t STRIDE = lizard::send::BLOCK_BYTES;
+struct WebRows {
+  std::array<uint32_t, 2 * WH_GPU_WORDS> tab{};
+  uint32_t full = 0, last = 0, count = 0;
+
+  bool fits(uint64_t bytes, int log2, uint32_t budget) {
+    if (!budget || !bytes || bytes > budget) return false;
+    if (log2 == -1) log2 = xfer_sb_log2_for(bytes);
+    const uint32_t chunks = xfer_source_blocks(bytes, log2);
+    if (!chunks) return false;
+    const size_t size = size_t{1} << log2;
+    const size_t tail = size_t(bytes) - (chunks - 1) * size;
+    full = wh_gpu_plan(std::min(size, size_t(bytes)), tab.data());
+    const bool same = chunks == 1 || tail == size;
+    last = same ? full : wh_gpu_plan(tail, tab.data() + WH_GPU_WORDS);
+    const uint64_t rows = uint64_t(chunks - 1) * full + last + 1;
+    if (!full || !last || rows * STRIDE > budget) return false;
+    count = chunks;
+    if (same) std::copy_n(tab.data(), WH_GPU_WORDS, tab.data() + WH_GPU_WORDS);
+    return true;
+  }
+};
+
 struct Prep {
   Slot slot;
   std::string name, dir, packed, why;
   uint64_t length = 0, sent = 0;
   int sbLog2 = -1, compression = 0;
   bool pack = true;
+  uint32_t gpuBudget = 0;
+  WebRows gpu;
   std::atomic<int> state{0};   // ai: 0 under way, 1 made, -1 failed or cancelled
   std::atomic<bool> cancel{false};
   liz_tx* tx = nullptr;
@@ -88,7 +120,10 @@ void run(Prep* p) {
       if (k.packed) { p->packed = k.path; p->name = k.name; p->sent = k.size; p->compression = 1; }
     }
     if (p->cancel) throw std::runtime_error("cancelled");
-    const bool spill = p->dir.rfind("/opfs/", 0) == 0;
+    // In-memory handles support CPU fallback and restarts without solving
+    // the file again. Keep the normal OPFS path above the GPU budget.
+    const bool resident = p->gpu.fits(p->sent, p->sbLog2, p->gpuBudget);
+    const bool spill = !resident && p->dir.rfind("/opfs/", 0) == 0;
     p->tx = liz_tx_new_read(p->packed.empty() ? readBlob : readPacked, p, p->sent, p->name.c_str(), p->compression ? LIZ_TX_ZSTD : 0, p->sbLog2,
                             spill ? p->dir.c_str() : nullptr);
     if (!p->tx) throw std::runtime_error(liz_last_error());
@@ -108,8 +143,9 @@ extern "C" {
 // ai: "/opfs" (the origin's files: the packed stream and the spill there) or "" (memory). Its folder is
 // ai: store/lizard-send/<a fresh id>; folders there no thread holds (an earlier page's) are removed first. Its reader is
 // ai: the caller's to start, on lizw_prep_slot (the thread waits on it meanwhile).
-EMSCRIPTEN_KEEPALIVE Prep* lizw_prepare(double length, const char* name, int sbLog2, int pack, const char* store) {
+EMSCRIPTEN_KEEPALIVE Prep* lizw_prepare(double length, const char* name, int sbLog2, int pack, const char* store, uint32_t gpuBudget) {
   auto p = std::make_unique<Prep>();
+  p->gpuBudget = gpuBudget;
   p->length = uint64_t(length); p->name = name ? name : ""; p->sbLog2 = sbLog2; p->pack = pack != 0;
   const std::string base = std::string(store && *store ? store : "/tmp") + "/lizard-send";
   std::error_code e;
@@ -123,11 +159,62 @@ EMSCRIPTEN_KEEPALIVE Prep* lizw_prepare(double length, const char* name, int sbL
   raw->t = std::thread(run, raw);
   return raw;
 }
+// Metadata is copied after reseeding, so the control TOI matches this run.
+// Eight words, two tables and a padded control row. The layout is known
+// before the workers finish solving, so the page can compile in parallel.
+EMSCRIPTEN_KEEPALIVE int lizw_wh_info(Prep* p, uint32_t* out) {
+  const auto& w = p->gpu;
+  if (!w.count) return 0;
+  const auto& tx = *p->tx->x;
+  if (!out) return 8 + w.tab.size() + STRIDE / 4;
+  const auto file = tx.toi(), header = tx.headerToi();
+  out[0] = w.count; out[1] = w.full; out[2] = w.last; out[3] = WH_GPU_WORDS;
+  out[4] = file & 0xffff; out[5] = uint32_t(file >> 16);
+  out[6] = header & 0xffff; out[7] = uint32_t(header >> 16);
+  std::copy(w.tab.begin(), w.tab.end(), out + 8);
+  auto* dst = out + 8 + w.tab.size();
+  std::memset(dst, 0, STRIDE);
+  std::memcpy(dst, tx.header(), XFER_PAYLOAD);
+  return 1;
+}
+
+// Copy a bounded run of complete chunks. The page uploads each run once.
+EMSCRIPTEN_KEEPALIVE int lizw_wh_rows(Prep* p, uint32_t first, uint32_t end, uint8_t* dst, size_t size) {
+  const auto& w = p->gpu;
+  if (!dst || first >= end || end > w.count) return -1;
+  for (uint32_t c = first; c < end; ++c) {
+    const auto rows = c + 1 == w.count ? w.last : w.full;
+    const auto bytes = rows * STRIDE;
+    if (bytes > size || p->tx->x->gpuRows(c, dst, rows, STRIDE)) return -1;
+    dst += bytes;
+    size -= bytes;
+  }
+  return 0;
+}
+
+// Reserve one frame in constant time. The WebGPU shader expands the
+// descriptor into chunk and packet IDs. CPU fallback shares this cursor.
+EMSCRIPTEN_KEEPALIVE int lizw_wh_frame(Prep* p, uint32_t fresh, uint32_t* out) {
+  if (!p->gpu.count || !out) return -1;
+  const auto frame = p->tx->x->reserveFrame(fresh);
+  std::memcpy(out, &frame, sizeof frame);
+  return int(frame.data);
+}
+
 // ai: the reader's slot (blob-reader.mjs)
 EMSCRIPTEN_KEEPALIVE Slot* lizw_prep_slot(Prep* p) { return &p->slot; }
 // ai: 0 under way, 1 made (lizw_prep_tx), -1 failed or cancelled (lizw_prep_why)
-EMSCRIPTEN_KEEPALIVE int lizw_prep_state(Prep* p) { return p->state.load(); }
-EMSCRIPTEN_KEEPALIVE const char* lizw_prep_why(Prep* p) { return p->why.c_str(); }
+EMSCRIPTEN_KEEPALIVE int lizw_prep_state(Prep* p) {
+  // A first frame after reseeding can immediately wait on the spill
+  // thread. Keep the sender event loop free until that thread is running.
+  const int state = p->state.load();
+  return state == 1 && !p->tx->x->workersStarted() ? 0 : state;
+}
+EMSCRIPTEN_KEEPALIVE const char* lizw_prep_why(Prep* p) {
+  // Even after the initial hash succeeded, a chunk read or solve can fail.
+  if (p->state == 1) p->why = p->tx->x->fault();
+  return p->why.c_str();
+}
 // ai: the transfer once made, the prep's to free with it (lizw_prep_free frees it)
 EMSCRIPTEN_KEEPALIVE liz_tx* lizw_prep_tx(Prep* p) { return p->state == 1 ? p->tx : nullptr; }
 // ai: the bytes the transfer carries (the packed stream's where packed), its name and compression (1: zstd, pack.h)

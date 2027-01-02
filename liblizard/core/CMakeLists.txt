@@ -100,11 +100,22 @@ add_executable(lizard_gpu_check tools/gpu_check.cpp)
 target_link_libraries(lizard_gpu_check PRIVATE dec lizard_rx)
 endif()
 
-# ai: The transfer (rx/xfer_rx.h): src's xfer (with the test stream, BLAKE3's since 2026-11-15; shake.c before) and rq (RaptorQ, RFC 6330, since 2026-11-14; Wirehair V2 before),
-# ai: BLAKE3 with its vector kernels (below), zstd as one file under the project's shim (zstd/shim.c, the parameters
-# ai: pinned; 2026-10-05), compiled natively; vendor code without our warnings.
-# ai: LZ is liblizard/, the folder above this one.
+# Transfer codecs shared by native and WebAssembly builds.
 set(LZ ${CMAKE_CURRENT_SOURCE_DIR}/..)
+# Keep the vendored C++20 kernels, target detection and compile flags local.
+function(lizard_add_wirehair)
+  set(BUILD_TESTS OFF)
+  set(BUILD_SHARED_LIBS OFF)
+  if(LIZ_SCALAR OR LIZ_WASM_MVP)
+    set(WIREHAIR_ENABLE_WASM_SIMD128 OFF)
+  endif()
+  add_subdirectory(${LZ}/vendor/wirehair wirehair EXCLUDE_FROM_ALL)
+endfunction()
+lizard_add_wirehair()
+add_library(lizard_fountain STATIC ${LZ}/src/fountain.cpp)
+target_include_directories(lizard_fountain PRIVATE ${LZ}/vendor/wirehair/codec/v3)
+target_compile_features(lizard_fountain PRIVATE cxx_std_20)
+target_link_libraries(lizard_fountain PRIVATE wirehair)
 # ai: BLAKE3's vector kernels (2026-11-06), upstream's own, its dispatcher choosing at run time: on x86-64 SSE4.1 (in
 # ai: the v2 floor) and AVX2 (by cpuid) as upstream's assembly (gcc 13's build of its intrinsics ran 1.5 and 3.0 GiB/s
 # ai: on the 9950X, the assembly 2.2 and 4.3; the portable 1.36), no SSE2 (below the floor, never chosen) and no
@@ -139,15 +150,14 @@ set(XFER_VENDOR ${B3_SRC}
 # ai: frames go and are joined when it goes, none under emscripten), the default client's pack (tx/pack.h, 2026-11-14),
 # ai: what the library and a wasm build take;
 # ai: lizard_xfer adds the app's threaded receiving end.
-add_library(lizard_xfer_core STATIC rx/xfer_rx_core.cpp rx/store.cpp tx/xfer_tx.cpp tx/pack.cpp ${LZ}/src/xfer.c ${LZ}/src/rq.c ${XFER_VENDOR})
+add_library(lizard_xfer_core STATIC rx/xfer_rx_core.cpp rx/store.cpp tx/xfer_tx.cpp tx/pack.cpp ${LZ}/src/xfer.c ${XFER_VENDOR})
+target_link_libraries(lizard_xfer_core PUBLIC lizard_fountain)
 set_source_files_properties(${XFER_VENDOR} PROPERTIES COMPILE_OPTIONS "${LIZ_NOWARN}")
 if(EMSCRIPTEN AND B3_NEON)
   set_property(SOURCE ${B3_NEON} APPEND PROPERTY COMPILE_OPTIONS -mfpu=neon)   # ai: emscripten's arm_neon.h, on wasm SIMD
 endif()
 target_include_directories(lizard_xfer_core PUBLIC rx tx ${LZ}/src ${LZ}/zstd PRIVATE ${LZ}/vendor/blake3 ${LZ}/vendor/zstd)
 target_compile_definitions(lizard_xfer_core PRIVATE ${B3_DEFS})
-# ai: x86-64: the transfer at the x86-64-v2 floor as the codec (2026-11-15): RaptorQ's GF(256) multiply-add takes
-# ai: src/simd.h's x86 form (PSHUFB) only there; below it, its scalar twin
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   if(MSVC)
     target_compile_options(lizard_xfer_core PRIVATE /clang:-march=x86-64-v2)
@@ -226,7 +236,7 @@ endif()
 # ai: the sender (tx/sender.h, 2026-10-01): the transfer's sending end (tx/xfer_tx.h) and the frames painted by the C,
 # ai: or since 2026-10-02 on the GPU (tx/gpu_painter.h: the web's encoder kernels on wg, the tables from the C)
 if(LIZ_GPU)
-add_library(lizard_tx STATIC tx/sender.cpp tx/send_tables.cpp tx/gpu_painter.cpp tx/gpu_stream.cpp tx/stream_export.cpp tx/gpu_zstd.cpp)
+add_library(lizard_tx STATIC tx/sender.cpp tx/send_tables.cpp tx/gpu_painter.cpp tx/gpu_schedule.cpp tx/gpu_stream.cpp tx/stream_export.cpp tx/gpu_zstd.cpp)
 target_include_directories(lizard_tx PUBLIC tx)
 target_include_directories(lizard_tx SYSTEM PRIVATE ${TP} ${LZ}/vendor/zstd)   # ai: zstd: the GPU's frames' Huffman tables (tx/gpu_zstd.cpp)
 target_link_libraries(lizard_tx PUBLIC lizard_xfer lizard_codec wg lizard_sys lizard_replay Threads::Threads)   # ai: lizard_replay: a stream file's writer (tx/stream_export.cpp)

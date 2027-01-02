@@ -86,7 +86,7 @@ function swInit() {
       const b = batchOf.get(m.seq);
       batchOf.delete(m.seq);
       if (!b || !genc) { gpuGiveUp(new Error(`frames ${m.seq} came back with no GPU configuration`)); return; }
-      encodeQueue.push({ ...b, seq0: m.seq, blocks: new Uint8Array(m.buf), buf: m.buf, per: m.codes * b.cfg.V * b.cfg.B, next: 0, codes: m.codes, test: !!m.test, ms: m.ms / m.count, data: m.data });
+      encodeQueue.push({ ...b, seq0: m.seq, blocks: new Uint8Array(m.buf), buf: m.buf, per: m.per, pattern: m.pattern, fountain: m.fountain, next: 0, codes: m.codes, test: !!m.test, ms: m.ms / m.count, data: m.data });
       pump();
       return;
     }
@@ -105,7 +105,7 @@ function swCall(msg, transfer = []) {
 
 // ai: The GPU encoder (Performance's #enc, 2026-09-29; gpu/encoder.mjs), for a PC with a good GPU: the sender
 // ai: had lagged at 1024 sub-channels. Its latency matters little and a dropped frame does, so frames go in batches (16, fewer
-// ai: where the device's memory holds fewer: cfg.batch): the worker makes a batch's blocks alone, the page encodes the batch on
+// ai: where the device's memory holds fewer: cfg.batch): the worker sends packet IDs or complete blocks, the page encodes the batch on
 // ai: the device into one of its configuration's two halves as it arrives, and presents a frame's slot on #cg when the
 // ai: frame is due, two batches asked for ahead (up to 32 frames: a stall anywhere is absorbed there, not dropped);
 // ai: the wasm path puts the worker's pixels on #c, AHEAD frames ahead. auto takes it where a device builds and its first frame
@@ -164,7 +164,7 @@ function pump() {
     const k = Math.max(1, Math.min(b.count - b.next, b.cfg.sub, cost ? Math.floor(tickBudget / cost) : 1));
     // ai: the count the pilots carry: the painted count (seq) of the encode's first frame, mod 4 (SPEC 7.3); a test
     // ai: stream's batch its ids alone, the payloads made on the device (send-worker.mjs)
-    try { genc.encode(b.half, b.next, b.blocks.subarray(b.next * b.per, (b.next + k) * b.per), k, b.cfg, (b.seq0 + b.next) & 3, b.test); } catch (e) { gpuGiveUp(e); return false; }
+    try { genc.encode(b.half, b.next, b.blocks.subarray(b.next * b.per, (b.next + k) * b.per), k, b.cfg, (b.seq0 + b.next) & 3, b.test, b.fountain, b.next ? null : b.pattern); } catch (e) { gpuGiveUp(e); return false; }
     for (let f = b.next; f < b.next + k; f++) ahead.set(b.seq0 + f, { gcfg: b.cfg, slot: b.half * b.cfg.batch + f, w: b.cfg.W, codes: b.codes, ms: b.ms, data: b.data[f] });
     b.next += k;
     tickBudget -= cost ? k * cost : tickBudget;
@@ -204,6 +204,18 @@ async function gpuEncoder() {
     return (genc = e);
   })().finally(() => { gencMaking = null; });
   return gencMaking;
+}
+// Auto can fall back before file preparation (no adapter), or after it
+// when the device cannot paint the requested frame format.
+async function tryGpu(my, make) {
+  try { return await make(); } catch (e) {
+    if (my !== gen) return null;
+    if ($("enc").value === "gpu") throw e;
+    console.warn("sender: the GPU encoder:", e);
+    genc?.destroy();
+    genc = gctx = null; gpuOff = String(e?.message ?? e);
+    return null;
+  }
 }
 async function gpuConfigure(s, codes, gap) {
   const e = await gpuEncoder();
@@ -270,7 +282,7 @@ $("subch").addEventListener("change", showBlocks);
 // ai: itself since 2026-10-02 (#subch 480, #fps 60: set here, after the page was drawn, they flashed auto first). A
 // ai: setting the user changed is kept over these (persist, below), and a URL preset over that.
 
-// A file goes as a RaptorQ transfer (the C's, lizard.h liz_tx): source blocks of 2^k bytes (?chunk=10..24 names k, 16 MiB unless
+// A file goes as a Wirehair V3 transfer (the C's, lizard.h liz_tx): source blocks of 2^k bytes (?chunk=10..26 names k, 64 MiB unless
 // ai: asked), a fountain each, the session header in the light, and only there: the receiver reads it blind
 // ai: (2026-09-26).
 const URLP = new URLSearchParams(location.search), SB_LOG2 = +URLP.get("chunk") || null;   // ai: null: src/xfer.h xfer_sb_log2_for's
@@ -514,32 +526,48 @@ async function start() {
   // ai: the file's transfer is the worker's, made at the pick's first Start (prepare, 2026-11-01; at the pick before,
   // ai: every source block compressed for picks never sent) and kept through stops; one whose making failed says why (a
   // ai: file the browser no longer reads: changed since it was chosen), and the next Start prepares it again
-  if (!test) { file.posted ??= prepare(file); await file.posted; }
+  if (file) {
+    if (!file.posted) {
+      const encoder = wantGpu() ? await tryGpu(my, gpuEncoder) : null;
+      if (my !== gen) return;
+      const limits = encoder?.device.limits;
+      // Cap the resident rows even on adapters with very large bindings.
+      const budget = limits ? Math.min(128 << 20, limits.maxBufferSize, limits.maxStorageBufferBindingSize) : 0;
+      file.posted = prepare(file, budget);
+    }
+    await file.posted;
+  }
   if (my !== gen) return;
   if (!test && file.failed) { const e = file.failed; file.posted = null; file.failed = null; throw /could not be read/.test(e.message) ? alone(`File changed: choose ${file.bundled ? "the files" : "it"} again`) : e; }
   // ai: The spec after the prepare, so the room is the one the preparing controls left.
   const s = spec();
-  // The worker holds the codec and, for a file, the fountain: the page keeps neither.
+  // The worker owns the file schedule and the CPU encoders throughout the run.
   swInit();
   ahead.clear(); inflight = 0; reqSeq = 0; spare = []; respecPending = false; behind = 0;
   const codes = codesOf(), gap = gapOf(), made = await swCall({ type: "start", spec: s, pick: file ? file.pick : null, codes, gap, seed: test ? null : seedOf($("seed").value), every: refreshOf(), clock: clockOf(), colours: [inkOf(), paperOf()] });
   // ai: The GPU encoder for this run, where the menu asks for it and it builds (WebGPU by name: its failure is the start's).
   // ai: Its configuration is this run's only if the run is still this one when it comes back.
   if (wantGpu()) {
-    let c = null;
-    try { c = await gpuConfigure(s, codes, gap); } catch (e) {
-      if (my !== gen) return;
-      if ($("enc").value === "gpu") throw e;
-      console.warn("sender: the GPU encoder:", e);
-      try { genc?.destroy(); } catch {}
-      genc = gctx = null; gpuOff = String(e?.message ?? e);
-    }
+    const c = await tryGpu(my, () => gpuConfigure(s, codes, gap));
     if (my !== gen) { if (c) genc?.release(c); return; }
+    if (c && file) {
+      const encoder = genc, active = () => my === gen && genc === encoder;
+      try {
+        const { info } = await swCall({ type: "fountain" });
+        if (!active()) return;
+        if (info) await encoder.setFountain(info, async (first, end) =>
+          (await swCall({ type: "fountainRows", first, end })).rows, active);
+      } catch (e) {
+        if (!active()) return;
+        console.warn("sender: using Wasm Wirehair packets with WebGPU paint", e);
+      }
+      if (!active()) return;
+    }
     gcfg = c;
   }
   // ai: What is painted: the label, the payload, the block's bytes, the blocks a frame, the codes and their gap.
   cfg = { label: made.label, mode: file ? "file" : "test", usefulBytes: made.usefulBytes, blocksPerFrame: made.blocksPerFrame, codes, gap };
-  shown = s; cycle = made.xfer?.cycle ?? 0; dataSent = 0; dataWin = 0; fileBytes = file?.size ?? 0; sentBytes = made.xfer?.length ?? 0;
+  shown = s; cycle = file?.cycle ?? made.xfer?.cycle ?? 0; dataSent = 0; dataWin = 0; fileBytes = file?.size ?? 0; sentBytes = made.xfer?.length ?? 0;
   showEnc();
   showBlocks();
   // ai: length: the bytes the transfer carries, the file packed where that paid (core/tx/pack.h)
@@ -576,7 +604,7 @@ async function start() {
       const n = gcfg.batch, buf = spare.pop();
       batchOf.set(reqSeq, { cfg: gcfg, half: gcfg.half, count: n });
       gcfg.half ^= 1; gcfg.pending += n;
-      sw.postMessage({ type: "frames", gen, seq: reqSeq, count: n, baseId: nextId, buf }, buf ? [buf] : []);
+      sw.postMessage({ type: "frames", gen, seq: reqSeq, count: n, baseId: nextId, fountain: !!genc.fountain, buf }, buf ? [buf] : []);
       reqSeq += n; nextId += n * cfg.blocksPerFrame * cfg.codes; inflight++;
     }
     else while (!respecPending && inflight + ahead.size < AHEAD) {
@@ -641,6 +669,7 @@ function stop() {
   ahead.clear(); inflight = 0; spare = []; respecPending = false;
   ctx.clearRect(0, 0, canvas.width, canvas.height); image = null;
   // ai: The GPU encoder's configurations go (the device stays for the next start); its canvas is hidden.
+  genc?.clearFountain();
   if (genc) for (const c of [...genc.cfgs]) genc.release(c);
   gcfg = null; batchOf.clear(); encodeQueue.length = 0; gcanvas.hidden = true; canvas.hidden = false;
   repickAgain = repickLater = false;
@@ -750,11 +779,11 @@ function changed() {
 // ai: Stop or a new selection meanwhile cancels it (cancelPrep, from stop): the worker, told "cancel" with the prepare's
 // ai: number, stops the pack at its next round of frames and the hash at its next source block; the next Start prepares
 // ai: anew. Kept through a stop once prepared, as before. The file goes to the worker as itself (a Blob, a reference).
-function prepare(p) {
+function prepare(p, gpuBudget) {
   const my = ++prepGen;
   prepping = { pick: p.pick, worker: true, my };
   swInit();
-  sw.postMessage({ type: "prepare", pick: p.pick, prep: my, blob: p.blob, xfer: { name: p.name, sbLog2: SB_LOG2, cores: CORES_ASKED } });
+  sw.postMessage({ type: "prepare", pick: p.pick, prep: my, blob: p.blob, xfer: { name: p.name, sbLog2: SB_LOG2, cores: CORES_ASKED, gpuBudget } });
   return new Promise((ok) => prepWaits.set(my, ok));   // ai: settled by its answer (madeFor), prepared, failed or cancelled
 }
 const prepWaits = new Map();
@@ -769,7 +798,10 @@ function cancelPrep() {
 // ai: its cycle known only now, the sending line said again with it; a failure ends the run.
 let runPick = null, runName = "";
 function madeAll(m) {
-  if (chosen?.pick === m.pick) { if (m.error) chosen.failed = new Error(m.error); else chosen.sent = m.sent; }
+  if (chosen?.pick === m.pick) {
+    if (m.error) chosen.failed = new Error(m.error);
+    else { chosen.sent = m.sent; chosen.cycle = m.cycle; }
+  }
   if (!running || runPick !== m.pick) { if (!running) showReady(); return; }
   if (m.error) { fail("File not prepared", new Error(m.error)); return; }
   sentBytes = m.sent; cycle = m.cycle;

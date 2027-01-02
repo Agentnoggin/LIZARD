@@ -1,7 +1,7 @@
 // ai: The sending end's ids and blocks for a file through the wasm build of the C (lizard.h liz_tx over the plain module,
 // ai: core/tx/xfer_tx.cpp as emscripten builds it; the JS sender, sim/xfer.mjs, until 2026-11-25), frame after frame:
-// ai: each frame's ids as 12 bytes (the bare id and the 48-bit TOI, the file's or its session header's, little-endian, and
-// ai: a reserved byte), then each block's 460 bytes, the layout of `tx_check ids`, so the native build of the same C is
+// ai: each frame's ids as 12 bytes (the bare id and the 48-bit TOI, the file's or its session header's, little-endian),
+// ai: then each block's 364 bytes, the layout of `tx_check ids`, so the native build of the same C is
 // ai: held to the wasm build's byte for byte (two compilers, two targets):
 // ai:   node gen/xfer_tx_ref.mjs <file> <frames> <blocks a frame> <out> [seed]    (the carousel's seed, 1 unless given)
 import { readFileSync, writeFileSync } from "node:fs";

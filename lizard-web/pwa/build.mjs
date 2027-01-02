@@ -3,7 +3,7 @@
 // ai: build output, never edited by hand.
 // ai:   1. crawl: from the three pages, every file a page or a shipped module names by a literal (an import specifier,
 // ai:      new URL(..., import.meta.url), a fetched path; referrer-relative, or a bare name beside the referrer), comments
-// ai:      left out so a path in one ships nothing; the codec's module (BUILT, liblizard/build.sh's output, RaptorQ and
+// ai:      left out so a path in one ships nothing; the codec's module (BUILT, liblizard/build.sh's output, Wirehair V3 and
 // ai:      zstd inside) among them, or no app;
 // ai:   2. copy: the pages to the root, their references re-pointed, and every other file under assets/ at its path under
 // ai:      the project's root (assets/lizard-web/recv.mjs, assets/liblizard/sim/ob.mjs,
@@ -150,13 +150,14 @@ writeFileSync(join(OUT, "service-worker.js"), sw);
 // ai: file and does not serve it, and nothing loads it, so it is outside the worker's shell. Other hosts ignore it.
 writeFileSync(join(OUT, "_headers"), "/*\n  Cross-Origin-Opener-Policy: same-origin\n  Cross-Origin-Embedder-Policy: require-corp\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n");
 // ai: The licenses the app ships under, one text beside the pages, outside the worker's shell as _headers is: its wasm
-// ai: carries the codec, RaptorQ (the project's own, src/rq.c), BLAKE3 and Zstandard (BSD 3-Clause, which asks for its
+// ai: carries the codec, Wirehair V3, BLAKE3 and Zstandard (BSD 3-Clause, which asks for its
 // ai: notice with a binary),
 // ai: the file camera's wasm FFmpeg (LGPL, its text headed with its source and configuration) and zlib, and the build
 // ai: strips every comment.
 const NOTICES = [["", "LICENSE"], ["", "NOTICE"],
   ["Zstandard (liblizard/vendor/zstd), under its BSD 3-Clause option", "liblizard/vendor/zstd/LICENSE"],
-  ["RaptorQ's constants (liblizard/src/rq_tables.h), from RFC 6330, under the Simplified BSD License of the IETF Trust's Legal Provisions", "liblizard/src/rq_tables.LICENSE"],
+  ["Wirehair V3 (BSD 3-Clause)", "liblizard/vendor/wirehair/LICENSE"],
+  ["Wirehair V3 patent grant", "liblizard/vendor/wirehair/PATENTS.md"],
   ["BLAKE3 (liblizard/vendor/blake3), under its Apache License 2.0 option", "liblizard/vendor/blake3/LICENSE_A2"],
   ["", "liblizard/build/ffmpeg/wasm/licenses/ffmpeg.txt"], ["", "liblizard/build/ffmpeg/wasm/licenses/zlib.txt"],
   ["Inter (liblizard/vendor/fonts/inter), under the SIL Open Font License 1.1", "liblizard/vendor/fonts/inter/LICENSE.txt"],

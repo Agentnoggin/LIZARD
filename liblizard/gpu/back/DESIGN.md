@@ -8,7 +8,7 @@ their CRC-64 against the truth stream, on ms a frame at batch B (the iGPU's; the
 negative control; never on parity with the C. The tables named below come from the C codec: natively the host's
 (`core/dec/build.cpp`, `core/dec/codes.h`), and for the lab the wasm's exports (`init()` from `sim/ob.mjs`, section 8).
 
-Every block is 472 payload bytes, the first 12 the block id (the 40-bit bare id, the 48-bit TOI and a reserved byte). The pictures are 384, 512, 768, 1024, 1152, 1280 and
+Each 376-byte block starts with a 32-bit packet ID, a 16-bit chunk number and a 48-bit TOI. The pictures are 384, 512, 768, 1024, 1152, 1280 and
 1536 (the picture sizes a format has, `src/lizard_phy.h` `LIZARD_PICTURES`; tops 80, 128, 320,
 560, 720, 880 and 1024 sub-channels). The code
 rate follows the
@@ -62,7 +62,7 @@ every constant of the detrend is divided the same way at the store.
   one bit map: P = 1957 at the 3/4 code's 5120), inv = perm^-1; white = PRBS-23, x^23 + x^18 + 1 from the all-ones state, one bit a slot of the
   frame in pos order (`whiten_fill`), a data slot taking its frame coefficient's. Each sub-channel's count pilot
   carries the whitening XOR a bit of the painted picture's count (bit j & 1 in sub-channel j, both axes), its reference
-  the whitening alone (SPEC 7.3); the soft stage reads both and fits the grid's shift from them. 472 * 8 + 64 = 3840 bits, the k of the 3/4, 2/3 and
+  the whitening alone (SPEC 7.3); the soft stage reads both and fits the grid's shift from them. 376 * 8 + 64 = 3072 bits, the k of the 3/4, 2/3 and
   1/2 codes; the 6/7 code's k is 3968, and its bits past 3840 go in as known zeros at 127, as the C's do.
 - **C LDPC**: normalised min-sum, layered by block row, norm 13/16, posteriors clamped to +-8191, messages to
   +-127, cap 30 iterations, sweep direction alternating each iteration, exit on a clear syndrome. Integer
@@ -327,7 +327,7 @@ Unequal: verdict 4.
   chunk), 7 iterations run (summed over the frame's codewords).
 
 The host reads REC whole, V, ITS, BCOUNTS and PILOT in the batch's one readback (`core/dec/front.cpp`). The checks
-hold each payload after its 12-byte id to the test stream (BLAKE3 of the id's low five bytes, the tools' own: the receiver's judge, the
+hold each payload after its 12-byte id to the test stream (BLAKE3 of the id's low six bytes, the tools' own: the receiver's judge, the
 replay's per-frame `bad`), which must be 0; a receiver has only the CRC, which is what makes the CRC the last word.
 
 ## 8. Tables and where each comes from

@@ -12,13 +12,13 @@
 
 namespace lizard {
 
-// ai: the queue's bound, 31 MB: a 16 MiB source block's solve and hash are tens of ms, so this is seconds of backlog at any
-// ai: format's rate; past it a block is lost (counted), which the fountain covers as any other loss
+// Allow 65,536 verified packets (23.5 MiB) to queue while the CPU is busy.
+// A packet dropped at the bound counts as a loss and the fountain covers it.
 static constexpr size_t QUEUE_MAX = 1 << 16;
 
 XferRx::XferRx(const std::string& storeDir, std::function<void(const std::string&)> log) : log_(std::move(log)) {
   // ai: a solver a physical core, at most SOLVERS_MAX: a transfer's last source blocks, which the interleave completes together,
-  // ai: solve side by side. Past 4 the solves share DRAM's bandwidth (a 16 MiB solve streams ~36 MB, past a CCD's L3):
+  // ai: solve side by side. The original pool sizing used 16 MiB chunks (about 38 MiB per solve).
   // ai: on the 9950X a 1 GiB file done 1.59 s after its last block with 4, 1.06 s with 16 at 600 MB more and 1.7x the
   // ai: work (2026-11-14), so 4. LIZ_SOLVERS=<n> the lab's count, uncapped (0: each solve on the worker)
   constexpr unsigned SOLVERS_MAX = 4;

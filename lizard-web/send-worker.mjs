@@ -1,13 +1,11 @@
-// The sender's encoder, off the page's thread (lizard-web/send.mjs), for a LIZARD symbol. It builds each frame's
-// blocks (the test stream, or the fountain for a file), encodes them and writes the finished RGBA pixels in wasm
-// (src/lizard_phy.c lizard_paint_rgba), a few frames ahead of the page, so the page only puts pixels on its canvas. At
-// 1024 sub-channels that was 13 ms here and a few on the page, where the page used to spend 45 ms a frame on both (2026-09-23,
-// n = 2048 then).
+// The web sender prepares files and accounts for fresh slots here. WebGPU
+// expands frame descriptors into packets and paints them on the page.
+// The CPU fallback builds packets here and can paint RGBA frames in Wasm.
 //
 // Messages run one at a time in arrival order (the chain below), so a frame asked for after a re-pick is encoded with
 // the new code and one asked for before it with the old: the page's block ids stay right across the change.
 //
-// A file goes as a RaptorQ transfer in source blocks (lizard.h liz_tx, the C's sending end through the threaded module,
+// A file goes as a Wirehair V3 transfer in source blocks (lizard.h liz_tx, the C's sending end through the threaded module,
 // liblizard/bindings/wasm/dist/lizard-mt.mjs, since 2026-11-25: its source blocks made on the module's threads behind the
 // first frames): its session header in the light, a fountain per source block, and the block ids chosen by the transfer's
 // schedule, so the page's baseId only counts blocks. It is made when the page's file is picked ("prepare"), and a start
@@ -18,15 +16,14 @@
 // ai: modules of white between the rims could not be seen; packed to their quiet zones from 2026-09-28, since with two
 // ai: codes the whole performance rests on packing), the first with the frame's first blocksPerFrame ids and the second
 // ai: with the next, one format and one word for both.
-// ai: Under the page's GPU encoder (gpu/encoder.mjs, since 2026-09-29) frames are asked for a batch at a time
-// ai: ("frames": count frames from seq) and come back as their blocks alone, one buffer, frame after frame, each codes x
-// ai: blocksPerFrame x 376 bytes; the page encodes them. The test stream's come as their ids alone (test, 2026-11-15):
-// ai: the encoder makes each payload from its id on the device (BLAKE3, liblizard/src/xfer.h stream_fill), so nothing here hashes.
+// The page receives a batch of 64-byte frame descriptors for GPU scheduling
+// or complete blocks for the CPU packet fallback. Refresh tables accompany
+// the first batch of a configuration and any later change in slot delays.
 // ai: Refresh (the C's rule: ob.mjs Refresh over core/tx/refresh.h; the page's "refresh", sent with every start too): a held block repeats the
 // ai: id at its place in the frame before, so only the new places take ids (the transfer's schedule, or the test
 // ai: stream's from baseId); the frame before is forgotten at start, an accepted respec and stop.
 import createMt from "../liblizard/bindings/wasm/dist/lizard-mt.mjs";
-import { init as initOb, Lizard, frameBlocks, isControlId, ID_BYTES, BLOCK, idPut, idGet, toiGet, hex, Refresh } from "../liblizard/sim/ob.mjs";
+import { init as initOb, Lizard, frameBlocks, isControlId, ID_BYTES, BLOCK, idGet, toiGet, hex, Refresh } from "../liblizard/sim/ob.mjs";
 
 // ai: fc: the paint's codec (the C's paint on the plain module, sim/ob.mjs Lizard), made at each start and respec; buf
 // ai: its frame's blocks
@@ -46,8 +43,27 @@ let testToi = 1;
 // ai: 48 bits (the TOI's), 0 none stepped over
 const drawToi = () => { const r = crypto.getRandomValues(new Uint32Array(2)); return ((r[0] & 0xffffff) * 2 ** 24 + (r[1] & 0xffffff)) || 1; };
 const refresh = new Refresh();
+// Mirror RefreshLayout in core/tx/gpu_schedule.cpp. Only a layout change
+// needs a table upload. Keep the previous IDs on the GPU across batches.
+let layout = null, before = false;
+function refreshLayout(total) {
+  const places = refresh.places;
+  const delays = places ? Math.max(1, ...places) : 1;
+  const counts = new Uint32Array(delays);
+  const words = new Uint32Array(delays === 1 ? 1 : 1 + total * (delays + 1));
+  words[0] = delays;
+  if (delays === 1) counts[0] = total;
+  else for (let t = 0, i = 1; t < total; t++) {
+    const col = places[t % places.length] - 1;
+    words[i++] = 1 << col;
+    words.set(counts, i);
+    counts[col]++;
+    i += delays;
+  }
+  return { words, counts };
+}
 // ai: the test stream's n new ids from the page's base (a frame's own range: baseId to baseId + its blocks)
-const run = (base, n) => Float64Array.from({ length: n }, (_, i) => base + i);   // ai: bare ids are 40 bits (src/xfer.h)
+const run = (base, n) => Float64Array.from({ length: n }, (_, i) => base + i);   // ai: bare ids are 48 bits (src/xfer.h)
 // ai: a frame's new data blocks: its new ids but the session header's (every test stream block is data)
 const dataOf = (ids, fresh) => { let n = 0; for (let t = 0; t < ids.length; t++) if (fresh[t] && (!xs || !isControlId(ids[t]))) n++; return n; };
 function dropRun() {
@@ -76,17 +92,17 @@ function heap() {
 // ai: on a thread of the module's: the file read where it lies, a slice at a time, by its reader (blob-reader.mjs, a
 // ai: worker holding the file, as the module's threads ask); packed where that pays (core/tx/pack.h, the default client's: the stream in a folder of its own under
 // ai: /opfs/lizard-send); its chaining values hashed and its session header made, then its source blocks made by the module's
-// ai: threads, a worker a core, their symbols spilled to the same folder (no encoder kept); until every one is made a
-// ai: frame carries the session header alone. prepare() polls it, a cancel (stopped) stopping the pack at its next round of
+// threads. Keep the encoders for a resident WebGPU transfer. Otherwise spill the symbols to the same folder
+// when available. prepare() polls it, a cancel (stopped) stopping the pack at its next round of
 // ai: frames and the hash at its next source block. frameIds(n) takes the next n blocks of its schedule and gives their
 // ai: ids; block and toiFor answer from the blocks taken (kept while a frame of the run may still name them: keep). made
 // ai: settles once every source block is (the bytes it carries and its cycle then said to the page). The reader lives
 // ai: as long as the transfer (the spill's segments are made again from the file).
 class Tx {
-  static async prepare(blob, { name, sbLog2, cores: n }, stopped = () => false) {
+  static async prepare(blob, { name, sbLog2, cores: n, gpuBudget = 0 }, stopped = () => false) {
     const M = await mt(n || undefined), t = new Tx();
     const ps = [name, STORE].map(cstr);
-    const prep = M._lizw_prepare(blob.size, ps[0], sbLog2 ?? -1, 1, ps[1]);
+    const prep = M._lizw_prepare(blob.size, ps[0], sbLog2 ?? -1, 1, ps[1], gpuBudget);
     ps.forEach((p) => M._free(p));
     const reader = new Worker(new URL("./blob-reader.mjs", import.meta.url), { type: "module" });
     reader.postMessage({ memory: M.wasmMemory, slot: M._lizw_prep_slot(prep), blob });
@@ -99,7 +115,16 @@ class Tx {
     t.prep = prep; t.reader = reader; t.h = M._lizw_prep_tx(prep);
     t.length = M._lizw_prep_sent(prep); t.name = M.UTF8ToString(M._lizw_prep_name(prep)); t.compression = M._lizw_prep_compression(prep);
     t.blocks = new Map(); t.buf = 0; t.cap = 0;
-    t.made = (async () => { for (let i = 0; !t.info().cycle; i++) { if (!t.h) throw new Error("let go"); await new Promise((r) => setTimeout(r, Math.min(50, 2 + i))); } return t.info(); })();
+    t.made = (async () => {
+      for (let i = 0; t.h; i++) {
+        const info = t.info();
+        if (info.cycle || !info.sourceBlocks) return info;
+        const why = M.UTF8ToString(M._lizw_prep_why(prep));
+        if (why) throw new Error(why);
+        await new Promise((r) => setTimeout(r, Math.min(50, 2 + i)));
+      }
+      throw new Error("let go");
+    })();
     t.made.catch(() => {});
     return t;
   }
@@ -115,8 +140,38 @@ class Tx {
   }
   // ai: the schedule drawn from seed (liz_tx_seed: before the first frame)
   reseed(seed) { if (MT._liz_tx_seed(this.h, seed >>> 0) < 0) throw new Error(MT.UTF8ToString(MT._liz_last_error())); }
+  // Transfer ordinary ArrayBuffers to the page. Wasm's shared heap stays in
+  // the worker and can grow during the solve or any scratch allocation.
+  fountain() {
+    const n = MT._lizw_wh_info(this.prep, 0);
+    if (!n) return null;
+    const p = MT._malloc(4 * n);
+    try {
+      if (!p || MT._lizw_wh_info(this.prep, p) !== 1) throw new Error("Wirehair tables unavailable");
+      const info = new Uint32Array(new Uint32Array(heap().buffer, p, n));
+      this.wh = info.slice(0, 8);
+      return info;
+    } finally { MT._free(p); }
+  }
+  rows(first, end) {
+    const [count, full, last] = this.wh;
+    const size = ((end - first) * full + (end === count ? last - full : 0)) * (BLOCK + 8);
+    const p = MT._malloc(size);
+    try {
+      if (!p || MT._lizw_wh_rows(this.prep, first, end, p, size)) throw new Error("Wirehair rows unavailable");
+      return new Uint8Array(heap().subarray(p, p + size));
+    } finally { MT._free(p); }
+  }
+  reserve(fresh, words, offset) {
+    if (!this.buf) { this.cap = 64; this.buf = MT._malloc(this.cap); }
+    const n = MT._lizw_wh_frame(this.prep, fresh, this.buf);
+    if (n < 0) throw new Error("Wirehair frame unavailable");
+    words.set(new Uint32Array(heap().buffer, this.buf, 16), offset);
+    return n;
+  }
   frameIds(n) {
-    if (n > this.cap) { if (this.buf) MT._free(this.buf); this.buf = MT._malloc(n * BLOCK); this.cap = n; }
+    const size = n * BLOCK;
+    if (size > this.cap) { if (this.buf) MT._free(this.buf); this.buf = MT._malloc(size); this.cap = size; }
     if (MT._liz_tx_next(this.h, n, this.buf) < 0) throw new Error(MT.UTF8ToString(MT._liz_last_error()));
     const b = heap().slice(this.buf, this.buf + n * BLOCK), ids = new Float64Array(n);
     for (let k = 0; k < n; k++) { ids[k] = idGet(b, k * BLOCK); this.blocks.set(ids[k], b.subarray(k * BLOCK, (k + 1) * BLOCK)); }
@@ -186,11 +241,20 @@ async function handle(m) {
     }
     // ai: Developer Tools' Seed (2026-11-14): the schedule drawn from it before the first frame (a transfer made at the pick
     // ai: drew a random one); none given, the random one stands
-    if (xs && m.seed != null) xs.reseed(m.seed);
+    // A resumed transfer keeps its carousel position under the same seed.
+    if (xs && m.seed != null && xs.info().seed !== m.seed) xs.reseed(m.seed);
     codes = m.codes ?? 1; gapModules = m.gap;
     if (m.every) refresh.setEvery(m.every);
     refresh.setFormat(m.spec.subch, fc.blocks);
+    layout = null; before = false;
     postMessage({ type: "ready", gen: m.gen, label: labelOf(m.spec), usefulBytes: fc.blockBytes - ID_BYTES, blocksPerFrame: fc.blocks, xfer: xs?.info() });
+  } else if (m.type === "fountain") {
+    const info = xs.fountain();
+    postMessage({ type: m.type, gen: m.gen, info }, info ? [info.buffer] : []);
+  } else if (m.type === "fountainRows") {
+    await xs.made;
+    const rows = xs.rows(m.first, m.end);
+    postMessage({ type: m.type, gen: m.gen, rows }, [rows.buffer]);
   } else if (m.type === "respec") {
     // A re-pick (the room changed): a new code for the same transfer. Refused if the block size would move, which
     // would break the fountain's stream, exactly as the page used to refuse it.
@@ -198,11 +262,13 @@ async function handle(m) {
     if (next.blockBytes !== fc.blockBytes) { next.free(); postMessage({ type: "respec", gen: m.gen, ok: false }); return; }
     fc.free(); use(next); codes = m.codes ?? codes; gapModules = m.gap;
     refresh.setFormat(m.spec.subch, fc.blocks);
+    layout = null; before = false;
     postMessage({ type: "respec", gen: m.gen, ok: true, label: labelOf(m.spec), blocksPerFrame: fc.blocks });
   } else if (m.type === "colours") {
     colours = [m.ink, m.paper];
   } else if (m.type === "refresh") {
     refresh.setEvery(m.every);
+    layout = null;
   } else if (m.type === "clock") {
     clock = m.clock; fc?.setClock(...clock);
   } else if (m.type === "stop") {
@@ -237,17 +303,45 @@ async function handle(m) {
     postMessage({ type: "frame", gen: m.gen, seq: m.seq, w, codes, gap, buf: out.buffer, ms: performance.now() - t, data }, [out.buffer]);
   } else if (m.type === "frames") {
     if (!fc) return;
-    const t = performance.now(), V = fc.blocks, B = fc.blockBytes, per = codes * V * B, bytes = m.count * per;
-    const out = m.buf && m.buf.byteLength === bytes ? new Uint8Array(m.buf) : new Uint8Array(bytes), T = V * codes;
-    // ai: the batch's frames in order, each holding against the one before (the batch before's last for the first)
-    const all = Array.from({ length: m.count }, (_, f) => refresh.next(m.seq + f, T, (n) => (xs ? xs.frameIds(n) : run(m.baseId + f * T, n))));
-    const data = all.map(({ ids, fresh }) => dataOf(ids, fresh)), test = !xs;
+    const fountain = !!m.fountain;
+    if (fountain && !xs?.wh) throw new Error("missing Wirehair tables");
+    const t = performance.now(), V = fc.blocks, total = codes * V, test = !xs;
+    const scheduled = fountain || test, per = scheduled ? 64 : total * BLOCK, bytes = m.count * per;
+    const out = m.buf && m.buf.byteLength === bytes ? new Uint8Array(m.buf) : new Uint8Array(bytes);
+    const data = [], words = scheduled ? new Uint32Array(out.buffer) : null;
+    let pattern = null;
+    if (scheduled && !layout) { layout = refreshLayout(total); pattern = layout.words; }
     for (let f = 0; f < m.count; f++) {
-      if (test) { for (let t = 0; t < T; t++) idPut(out, f * per + t * B, all[f].ids[t], testToi); continue; }
-      for (let k = 0; k < codes; k++) out.set(blocksOf(all[f].ids.subarray(k * V, (k + 1) * V)), f * per + k * V * B);
+      if (scheduled) {
+        const { counts } = layout;
+        const at = 16 * f;
+        let fresh = total, due = 0xffffffff;
+        if (before && counts.length > 1) {
+          fresh = due = 0;
+          for (let d = 0; d < counts.length; d++) if (counts[d] && (m.seq + f) % (d + 1) === 0) {
+            due |= 1 << d;
+            fresh += counts[d];
+          }
+        }
+        if (test) {
+          const base = m.baseId + f * total;
+          words[at] = base; words[at + 1] = Math.floor(base / 2 ** 32);
+          words[at + 2] = testToi; words[at + 3] = Math.floor(testToi / 2 ** 32);
+          words[at + 6] = 0;
+          words[at + 11] = fresh;
+          data.push(fresh);
+        } else data.push(xs.reserve(fresh, words, at));
+        if (counts.length > 1) words[at + 13] = due;
+        before = true;
+      } else {
+        const { ids, fresh } = refresh.next(m.seq + f, total, (n) => xs.frameIds(n));
+        data.push(dataOf(ids, fresh));
+        for (let k = 0; k < codes; k++) out.set(blocksOf(ids.subarray(k * V, (k + 1) * V)), f * per + k * V * BLOCK);
+        if (f + 1 === m.count) xs.keep(ids);
+      }
     }
-    if (xs && m.count) xs.keep(all[m.count - 1].ids);
-    postMessage({ type: "frames", gen: m.gen, seq: m.seq, count: m.count, codes, test, buf: out.buffer, ms: performance.now() - t, data }, [out.buffer]);
+    postMessage({ type: "frames", gen: m.gen, seq: m.seq, count: m.count, codes, test, fountain,
+      pattern, per, buf: out.buffer, ms: performance.now() - t, data }, [out.buffer]);
   }
 }
 

@@ -146,7 +146,8 @@ val licenseText by tasks.registering(LicenseText::class) {
     val texts = listOfNotNull(
         "" to rootDir.resolve("../LICENSE"), "" to rootDir.resolve("../NOTICE"),
         "Zstandard (liblizard/vendor/zstd), under its BSD 3-Clause option" to lib.resolve("vendor/zstd/LICENSE"),
-        "RaptorQ's constants (liblizard/src/rq_tables.h), from RFC 6330, under the Simplified BSD License of the IETF Trust's Legal Provisions" to lib.resolve("src/rq_tables.LICENSE"),
+        "Wirehair V3 (BSD 3-Clause)" to lib.resolve("vendor/wirehair/LICENSE"),
+        "Wirehair V3 patent grant" to lib.resolve("vendor/wirehair/PATENTS.md"),
         if (onMac) null else "volk (liblizard/core/third_party/volk)" to lib.resolve("core/third_party/volk/LICENSE.md"),
         "JSON for Modern C++ (liblizard/core/third_party/json.hpp)" to lib.resolve("core/third_party/json.LICENSE.MIT"),
         if (onMac) null else "Vulkan headers (liblizard/core/third_party/vulkan-headers)" to lib.resolve("core/third_party/vulkan-headers/LICENSE.md"),

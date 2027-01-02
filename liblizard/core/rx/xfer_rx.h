@@ -4,7 +4,7 @@
 // ai: XferRxCore on this object's worker thread, its store files under storeDir. Threads: take, frame, clear and
 // ai: forget from any thread, one at a time under the transfer's own lock (2026-10-25: two receivers feed one transfer
 // ai: while one takes over from the other, receiver.h create's from; each receiver held a lock of its own until then);
-// ai: progress, taken and drain from any thread. RaptorQ solves and BLAKE3 run on solvers of the core's, a physical core
+// ai: progress, taken and drain from any thread. Wirehair V3 solves and BLAKE3 run on solvers of the core's, a physical core
 // ai: each (2026-11-14; on the worker before), so take never waits on them and a transfer's last source blocks solve side by side.
 #pragma once
 #include <array>

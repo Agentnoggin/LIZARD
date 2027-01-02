@@ -2,7 +2,7 @@
 // camera alone can recover a file. Before this the fountain's header went from the sender page to the receiver page over the rig's network, and
 // the block id was a convention of the lab's harness.
 //
-// A file is cut into source blocks of 2^k bytes (k 10 to 24; the last one shorter), each its own RaptorQ source block,
+// A file is cut into source blocks of 2^k bytes (k 10 to 26; the last one shorter), each encoded independently,
 // and the file verified against its one BLAKE3 root: a source block of 2^k bytes aligned at its own size is a whole
 // subtree of BLAKE3's tree, so its chaining value comes from the source block alone, made as it decodes, in any order
 // and while the rest arrive, and the chaining values of all the source blocks combine to the root (2026-09-24). Each
@@ -12,12 +12,12 @@
 // ---- The block ----
 // Every LIZARD block is 376 bytes (src/lizard_phy.c block_bytes, the same in every format and at every rate; with its CRC-64
 // the 3,072 data bits of every code, 24 columns of z = 128): the id, 96 bits in bytes 0 to 11, then XFER_PAYLOAD = 364 bytes of
-// payload. Bytes 0 to 4 are the bare id below, 40 bits little-endian (xfer_id_get); bytes 5 to 10 the TOI, 48 bits
-// little-endian (xfer_toi_get); byte 11 reserved, written 0 and ignored.
+// payload. All fields are little-endian. Bytes 0..3 hold the Wirehair packet ID,
+// 4..5 the chunk number and 6..11 the transfer object identifier (TOI).
 //
-//   bare id bits 39..24  source block   0 .. 65534 a source block of the object, 65535 (XFER_CONTROL) a control block
-//   bare id bits 23..0   symbol  a data block: the encoding symbol's ESI within its source block (src/rq.h)
-//                                a control block: 0 the session header; the rest reserved
+//   bare id bits 47..32  source block   0 .. 65534 for data, 65535 (XFER_CONTROL) for control
+//   bare id bits 31..0   symbol         Wirehair packet ID within a source block
+//                                       (control blocks use 0 for the session header, others reserved)
 //   TOI                  the object the block is of (1 .. 2^48 - 1); 0 none (no block goes under it, a receiver ignores one)
 //
 // Why a TOI: every block says which object it belongs to, so a receiver that sees two senders at once (two screens in
@@ -32,13 +32,10 @@
 // Two different objects share a TOI 1 time in 2^48 a pair.
 // A session header's TOI is the session's own, drawn by its sender (the reference senders from the send's seed): two
 // senders in one view share one 1 time in 2^48 a pair. The test stream's is drawn too.
-// Why 24 bits of symbol: RaptorQ's whole ESI (RFC 6330 3.2). A sender that runs out of ids wraps and repeats ones a
-// receiver may already hold; 2^24 is 364 times the source symbols of a 16 MiB source block, so a receiver has to miss 99.7% of
-// a source block's blocks before the sender repeats one.
-// Why 16 bits of source block: 65,535 source blocks, about 1 TiB at 16 MiB a source block; a larger file goes as parts, each its own
-// object and TOI.
+// A sender uses all 2^32 packet IDs per chunk before starting a new pass.
+// The 16-bit source block number permits 65,535 data chunks. The file length must also fit 40 bits.
 // Why the control range is at the top: a data block's id is then its source block and symbol as they are, source block 0's
-// running 0 .. 2^24 - 1 from zero, and no data id has to step round a control one.
+// running 0 .. 2^32 - 1 from zero, and no data id has to step round a control one.
 // The session header's id is the same under a TOI whatever it carries, so a receiver that drops a block whose id it has
 // seen misses the next description under it: a control block is new when its bytes are.
 //
@@ -49,7 +46,7 @@
 // bytes and every source block's source symbols follow from the file's length: a receiver builds any source block's decoder from the
 // session header.
 //
-// ---- The session header (bare id XFER_ID_HEADER = 0xffff000000 under the session's TOI), 364 bytes ----
+// ---- The session header (bare id XFER_ID_HEADER = 0xffff00000000 under the session's TOI), 364 bytes ----
 // A send's one plain block, its bootstrap (2026-11-20 evening): the session's description, one CBOR map (RFC 8949) from
 // byte 0, the rest of the block free (0, ignored); read from this one block. The map's keys are small integers, any
 // order, each at most once: an unsigned key is critical (one a receiver does not know keeps the file from being
@@ -60,7 +57,7 @@
 // that comes later is a key of its own, unsigned where an older receiver must not ignore it, negative where it may
 // (the extended session header and the session's instance, tabled 2026-11-20 with
 // archive/extended-session-header-2026-11-20/, would come back so). The file's TOI derived from the map less its sender (xfer_toi_of), never
-// stated (key 1 a file map's until 2026-11-22, now unknown and so critical): XFER_K_LOG2 (3, k:
+// stated (key 1 a file map's until 2026-11-22, now unknown and so critical): XFER_K_LOG2 (0, k:
 // source blocks of 2^k bytes), XFER_K_LENGTH (4, u40), XFER_K_ROOT (5, BLAKE3, a 32-byte string), XFER_K_NAME (6,
 // UTF-8, to 255 bytes: xfer_name_cut), XFER_K_COMPRESSION (-1, elective: the bytes are a compressor's stream, the name
 // its file's with the compressor's extension; XFER_COMP_ZSTD the default client's zstd frames, "<name>.zst"). A
@@ -81,25 +78,18 @@
 // content's), and the session header under the session's TOI. A receiver files every block by its TOI alone; a file's
 // TOI names its bytes, so any description of it describes the same file (xfer_same_file), and a receiver takes the
 // first it holds.
-// The fountain: RaptorQ (RFC 6330), each source block one RaptorQ source block of K = ceil(len / 364) source symbols of 364 bytes
-// (T = XFER_PAYLOAD; one sub-block, Z = N = 1), the last zero padded; symbol s of a source block is its ESI s, so symbols
-// 0 .. K - 1 are the source block's own bytes and the rest repair (src/rq.h). A source block of 364 bytes or less is a source
-// block of K = 1 like any other.
+// The fountain is Wirehair V3, profile WHV3K002, seed 0. Key 0 replaces the old critical key 3 so the
+// two protocols cannot pool packets under one TOI. Each source block has K = ceil(len / 364) source symbols.
+// IDs 0 .. K - 1 carry its bytes (zero pad the last symbol), higher IDs carry V3 repairs. For K = 1
+// every ID repeats the padded source symbol. The receiver checks only the actual file bytes.
 //
-// ---- The file's check (2026-11-21) ----
-// A file of one source block: its BLAKE3 the root, checked as it decodes (xfer_sb_check). Of two or more: each source
-// block's chaining value made as it decodes (xfer_sb_check), kept, and at the last the values combined and held to the
-// root (xfer_root_check); a file that fails is refused whole and collected again (only a broken sender makes one). The
-// manifest (the chaining values sent as a RaptorQ object under a TOI of its own, 2026-11-20; plain control blocks
-// before) is gone.
+// ---- The file's check ----
+// A single source block is checked directly against the root. With two or more, keep each chaining value
+// as it decodes (xfer_sb_check), then combine once (xfer_root_check) without rereading the file.
 //
 // ---- The source block size a sender picks (xfer_sb_log2_for) ----
-// 16 MiB (XFER_LOG2_DEFAULT, the largest power of two under RaptorQ's K'_max of 56,403 symbols: 46,092 of 364 bytes),
-// for a file of up to 65,535 source blocks (about 1 TiB); a file of 16 MiB or less is one source block of its own length. A file waits on its slowest source block, and the
-// fewer and larger the source blocks the less a slow source block costs: the schedule interleaves every source block, so a source block x symbols
-// late holds the file back by x / K of it, whatever the source block count. RaptorQ solves at K, K + 1 or K + 2 (none past in
-// 110,000 solves at 4, 8 and 16 MiB with half or 95% kept, the raptorq crate; src/rq.c the same symbols), so the size
-// is set by RaptorQ's K'_max and the decoder's memory (about 36 MB at a 16 MiB solve).
+// Default and maximum 64 MiB (184,366 symbols). The 40-bit length permits 16,384 chunks
+// at that size, 32,768 at 32 MiB and 65,535 at 16 MiB or below. Recovery may take more than K IDs.
 //
 // ---- The tree ----
 // The root of source blocks c[0..n), n >= 2: split at p, the largest power of two below n; left the root of c[0..p), right
@@ -120,17 +110,18 @@
 
 enum {
   XFER_ID_BYTES = 12, XFER_PAYLOAD = 364, XFER_BLOCK = XFER_ID_BYTES + XFER_PAYLOAD,
-  XFER_ID_BARE_BYTES = 5, XFER_ID_TOI = 5, XFER_TOI_BYTES = 6, XFER_ID_SPARE = 11,   // the bare id's bytes, the TOI's first and count, the reserved byte
-  XFER_ESI_BITS = 24, XFER_SBN_BITS = 16, XFER_TOI_BITS = 48,
+  XFER_ESI_BITS = 32, XFER_SBN_BITS = 16, XFER_TOI_BITS = 48,
+  XFER_ID_BARE_BYTES = (XFER_ESI_BITS + XFER_SBN_BITS) / 8,
+  XFER_ID_TOI = XFER_ID_BARE_BYTES, XFER_TOI_BYTES = XFER_TOI_BITS / 8,
   XFER_TOI_NONE = 0,
   XFER_CONTROL = (1 << XFER_SBN_BITS) - 1, XFER_MAX_SOURCE_BLOCKS = XFER_CONTROL,
-  XFER_HASH_BLAKE3 = 1,
-  XFER_LOG2_MIN = 10, XFER_LOG2_MAX = 24, XFER_LOG2_DEFAULT = 24,
+  XFER_LENGTH_BITS = 40, XFER_HASH_BLAKE3 = 1,
+  XFER_LOG2_MIN = 10, XFER_LOG2_MAX = 26, XFER_LOG2_DEFAULT = XFER_LOG2_MAX,
   XFER_CV = 32,
   XFER_NAME_MAX = 255, XFER_EXT_MAX = 32,
   // the description (2026-11-20 evening, CBOR; the file's own map since 2026-11-22): its keys (above); the most it
   // takes, the whole payload; the longest a description is (every key at its widest, the one compression a byte)
-  XFER_K_LOG2 = 3, XFER_K_LENGTH = 4, XFER_K_ROOT = 5, XFER_K_NAME = 6, XFER_K_COMPRESSION = -1, XFER_K_SENDER = -2,
+  XFER_K_LOG2 = 0, XFER_K_LENGTH = 4, XFER_K_ROOT = 5, XFER_K_NAME = 6, XFER_K_COMPRESSION = -1, XFER_K_SENDER = -2,
   XFER_COMP_NONE = 0, XFER_COMP_ZSTD = 1,
   // the sender's name at most (a two-byte head), and the file's name and the sender's together at most: what the payload
   // leaves past the other fields at their widest, both names' keys and two-byte heads, so every description a sender
@@ -142,22 +133,22 @@ enum {
   // what the parses return besides 0
   XFER_ERR = -1,
 };
-// A block's bare id (bytes 0 to 4): its source block over its symbol; and its TOI (bytes 5 to 10), the object's.
+// The first six bytes are the source block over its symbol. The next six are the TOI.
 typedef uint64_t xfer_id_t;
 typedef uint64_t xfer_toi_t;
 #define XFER_ID_HEADER ((xfer_id_t)XFER_CONTROL << XFER_ESI_BITS)
-#define XFER_ESI_MASK ((1u << XFER_ESI_BITS) - 1u)
+#define XFER_ESI_MASK UINT32_MAX
 #define XFER_TOI_MASK (((xfer_toi_t)1 << XFER_TOI_BITS) - 1u)
 // XFER_KIND_RESERVED: a control id other than the session header's, which a receiver ignores.
 enum { XFER_KIND_RESERVED = -1, XFER_KIND_DATA = 0, XFER_KIND_HEADER = 1 };
-static inline xfer_id_t xfer_id(uint32_t sbn, uint32_t symbol) { return (xfer_id_t)sbn << XFER_ESI_BITS | (symbol & XFER_ESI_MASK); }
+static inline xfer_id_t xfer_id(uint32_t sbn, uint32_t symbol) { return (xfer_id_t)sbn << XFER_ESI_BITS | symbol; }
 static inline uint32_t xfer_id_sbn(xfer_id_t id) { return (uint32_t)(id >> XFER_ESI_BITS) & XFER_CONTROL; }
-static inline uint32_t xfer_id_esi(xfer_id_t id) { return (uint32_t)id & XFER_ESI_MASK; }
+static inline uint32_t xfer_id_esi(xfer_id_t id) { return (uint32_t)id; }
 static inline int xfer_id_kind(xfer_id_t id) {
   const uint32_t s = xfer_id_esi(id);
   return xfer_id_sbn(id) != XFER_CONTROL ? XFER_KIND_DATA : !s ? XFER_KIND_HEADER : XFER_KIND_RESERVED;
 }
-// The block's bare id (bytes 0 to 4) and its TOI (bytes 5 to 10, written with the reserved byte 11 as 0).
+// The bare ID and TOI can be read or written independently.
 static inline xfer_id_t xfer_id_get(const uint8_t *block) {
   xfer_id_t id = 0;
   for (int i = XFER_ID_BARE_BYTES - 1; i >= 0; i--) id = id << 8 | block[i];
@@ -171,7 +162,6 @@ static inline xfer_toi_t xfer_toi_get(const uint8_t *block) {
 }
 static inline void xfer_toi_put(uint8_t *block, xfer_toi_t toi) {
   for (int i = 0; i < XFER_TOI_BYTES; i++) block[XFER_ID_TOI + i] = (uint8_t)(toi >> 8 * i);
-  block[XFER_ID_SPARE] = 0;
 }
 // A file's TOI: the first six bytes, little-endian, of BLAKE3's key derivation under the context "LIZARD TOI" over its
 // description's bytes (desc, len: the CBOR map as the session header carries it, xfer_desc_write's) less its sender:
@@ -192,10 +182,10 @@ typedef struct {
   uint8_t sender[XFER_SENDER_MAX];
 } xfer_header_t;
 
-// ceil(length / 2^sb_log2), or 0 where that is past XFER_MAX_SOURCE_BLOCKS or sb_log2 is out of range (an empty file
+// ceil(length / 2^sb_log2), or 0 where that is past the chunk count or length limits, or sb_log2 is out of range (an empty file
 // is 0 source blocks too: the caller tells them apart by length).
 uint32_t xfer_source_blocks(uint64_t length, int sb_log2);
-// The source block size's log2 a sender picks for a file of `length` bytes (above), or -1 past 65,535 source blocks of 16 MiB.
+// The source block size's log2 a sender picks for a file of `length` bytes (above), or -1 past the 40-bit length limit.
 int xfer_sb_log2_for(uint64_t length);
 // Bytes of source block `index` under h, 0 past the last.
 size_t xfer_sb_len(const xfer_header_t *h, uint32_t index);
@@ -264,13 +254,8 @@ void xfer_b3_hash(const uint8_t *in, size_t len, uint8_t out[XFER_CV]);
 // such a boundary when that is less.
 void xfer_b3_subtree(const uint8_t *in, size_t len, uint64_t counter, int root, uint8_t out[XFER_CV]);
 
-// The test stream, the reference tools' and no part of the format (since 2026-11-20): data blocks
-// under a TOI the sender draws, as any send's, no session header; block id i's payload the first len bytes of BLAKE3's extended
-// output of its bare id (its source block and symbol, bytes 0 to 4) as five little-endian bytes, the TOI no part. A
-// function of the id alone, so a receiver that knows it tells a test frame from its payloads without being told which
-// frame carried it (src/xfer.h stream_matches; the web's sim/ob.mjs blockJudge); BLAKE3, the transfer's own hash, so the library
-// carries one (SHAKE256 until 2026-11-15). Its vector: id 0's first 16 bytes cdc96eca844d7912acdbb3dca677757d, id 1's
-// 7784b17d1d8ff658cfe8f0e111316a96, id 0x0403020100's BLAKE3's own five-byte vector (test/vectors.mjs).
+// The diagnostic stream uses BLAKE3 XOF of the six little-endian bare ID bytes.
+// Exclude the TOI so the judge can identify a test frame from any data packet.
 void stream_fill(uint64_t id, uint8_t *out, uint32_t len);
 // 1 where payload (len bytes) is id's stream, else 0: compared an output block (64 bytes, one compression) at a time
 // as the stream is made, so a payload that is not the stream's (every block of a file) costs one compression.

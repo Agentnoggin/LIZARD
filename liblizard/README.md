@@ -1,10 +1,12 @@
 # liblizard
 
-The LIZARD code as a library: a luminance-only animated barcode that carries a file from a screen to a camera. A
-frame is a grey picture whose FFT coefficients carry blocks of 472 bytes (a 12-byte id naming the file's object, its TOI, then the source block and the symbol; 460 bytes of
-payload; under a CRC-64),
-each LDPC-coded at a rate that follows the frequency (6/7 inside, then 3/4 and 2/3, 1/2 outside), inside a border
-that says what is inside; a file goes as a fountain-coded transfer verified by its BLAKE3 root.
+LIZARD transfers files from a screen to a camera using a luminance-only animated barcode.
+Each frame carries LDPC-coded blocks in its FFT coefficients. A 376-byte block has a 12-byte
+header and 364 bytes of payload. A CRC-64 protects the block, and BLAKE3 verifies the whole file.
+
+All three header fields are little-endian. Bytes 0–3 hold the full unsigned Wirehair V3 packet ID,
+bytes 4–5 hold the source block number, and bytes 6–11 hold the transfer object identifier (TOI).
+Source block 65,535 is reserved for control packets. Its packet ID 0 identifies the session header.
 
 One C API (`include/lizard.h`), three bindings over it:
 
@@ -150,6 +152,23 @@ package below. Every build of the codec's module also carries the GPU sender's t
 (`bindings/wasm/tables.cpp` over `core/tx/send_tables.cpp`, the native painter's), which the web's WebGPU encoder
 paints from.
 
+For files whose solved Wirehair rows fit on the device, native and WebGPU senders use the same
+Slang pipeline. The CPU prepares the rows once, tracks frame counts and submits work. The
+`schedule` shader selects chunks, determines header positions, generates the 32-bit packet IDs and
+keeps held slots in GPU memory. The `whBlocks` shader writes complete packets into the input of
+`paint` on the same queue. The diagnostic stream uses the scheduler and generates its payload in `paint`.
+
+At normal refresh, the host uploads one 64-byte schedule descriptor per GPU batch of up to 16,384
+slots. For larger batches or varying slot delays it supplies a descriptor per frame. The delay table
+changes only with the configuration. The CPU sender uses the same deterministic schedule. The packet
+order for a given seed has changed, while the header layout and receiver remain compatible.
+
+`core/tx/send_plan.h` lists the Slang modules and `gen/gen.mjs` produces `gpu/send_wgsl.mjs`.
+The browser uses Wasm packets if the rows exceed the smaller of 128 MiB and the device limits,
+or if the packet pipeline cannot start. Run `ENC=gpu node lizard-web/check_send.mjs` from the
+repository root to check WebGPU. From `liblizard`, `build-native/linux/core/tx_check whcheck 133m 240 249`
+compares Vulkan with the serial reference, including warm-up, long counters and mixed refresh delays.
+
 The wasm package holds two builds of one module. `dist/lizard.mjs` runs the codec's vector paths on WebAssembly SIMD
 and throws C++ exceptions as wasm's own (wasm exception handling); `dist/lizard-mvp.mjs` is WebAssembly 1.0 with no
 extension (the codec's scalar paths, exceptions through JS; emscripten's libc has its sign extension, bulk memory and
@@ -157,7 +176,7 @@ saturating float-to-int lowered by binaryen, and the module is validated against
 without either. `init()` loads the SIMD build where the engine validates both SIMD and wasm exceptions (`hasSimd()`
 answers for SIMD alone) and the MVP build otherwise; `init(options, { build: "simd" | "mvp" })` names one. Both
 decode the same blocks from the same frames; the MVP build, on the codec's scalar paths, is several times slower. Both builds also
-carry the codec's own exports, RaptorQ's and the zstd shim, which the repository's pages and tools reach through
+carry the codec's own exports, Wirehair V3's and the zstd shim, which the repository's pages and tools reach through
 `sim/`; those are no interface of the package. The repository's web pages load the SIMD build alone, so they need both WebAssembly SIMD and wasm
 exceptions: of the browsers with SIMD, that leaves out Chrome 91 to 94 and Firefox 89 to 99.
 

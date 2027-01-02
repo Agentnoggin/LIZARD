@@ -1,7 +1,7 @@
 // ai: The native transfer's check stream (liblizard/core/tools/xfer_check.cpp): a random file of several source blocks sent
 // ai: by the wasm build of the C (lizard.h liz_tx over the plain module: core/tx/xfer_tx.cpp as emscripten builds it)
-// ai: through a lossy channel, written as flat 472-byte blocks (the id, 12 bytes: the bare id and the 48-bit TOI (the
-// ai: file's, or its session header's), then a reserved byte; then 460 payload bytes), and the receiving chain of the
+// ai: through a lossy channel, written as flat 376-byte blocks (the id, 12 bytes: the bare id and the 48-bit TOI (the
+// ai: file's, or its session header's), then 364 payload bytes), and the receiving chain of the
 // ai: same C's wasm build run on the same stream as the reference (liz_rx in memory: core/rx/xfer_rx_core.h's judge, its
 // ai: dedupe and the core, a frame of 40 blocks a call), so the native build is held to the wasm build (C against C;
 // ai: the JS chain, sim/xfer.mjs and the pages' dedupe, until 2026-11-25).
@@ -34,7 +34,7 @@ M.HEAPU8.set(file, fp);
 function sender(name, seed) {
   const nn = M.lengthBytesUTF8(name) + 1, np = M._malloc(nn);
   M.stringToUTF8(name, np, nn);
-  // ai: source blocks of 4 MiB, given: a 9 MB file at the default 16 MiB would be one source block, and the check is the receiver on several
+  // ai: source blocks of 4 MiB, given: a 9 MB file at the default 64 MiB would be one source block, and the check is the receiver on several
   const t = M._liz_tx_new_sized(fp, LENGTH, np, 0, 22);
   M._free(np);
   if (!t || M._liz_tx_seed(t, seed >>> 0) < 0) fail();
@@ -116,10 +116,12 @@ function receive(bytes) {
 const bad = stream.slice();
 for (let i = 0; i < got.length; i++) if (toiGet(bad, i * REC) === txToi && idSbn(idGet(bad, i * REC)) === 1) { bad[i * REC + ID_BYTES + 200] ^= 0x01; break; }
 writeFileSync(`${OUT}/bad.bin`, bad);
-// ai: The same transfer under another name (src/xfer.h xfer_same_file: its sender's TOIs, the seed's, the
-// ai: same): renamed.bin is stream.bin with every session header of its second half that sender's; a receiver takes it
-// ai: as the same transfer.
-const other = sender("check-9MB-renamed.txt", txSeed);
+// A sender's display name is outside the file TOI. A filename change would describe a new object.
+const other = sender("check-9MB.bin", txSeed);
+const alias = "second sender", aliasBytes = M.lengthBytesUTF8(alias) + 1, aliasPtr = M._malloc(aliasBytes);
+M.stringToUTF8(alias, aliasPtr, aliasBytes);
+if (M._liz_tx_sender(other, aliasPtr) < 0) fail();
+M._free(aliasPtr);
 let otherHeader = null;
 for (let f = 0; !otherHeader && f < 10000; f++) {
   M._liz_tx_next(other, B, fb);

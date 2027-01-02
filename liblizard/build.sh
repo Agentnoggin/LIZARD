@@ -1,7 +1,7 @@
 #!/bin/sh
 # ./build.sh          -> the codec's WebAssembly module (needs emsdk, source <emsdk>/emsdk_env.sh, and CMake 3.22 or later):
 #   the library's wasm target (CMakeLists.txt; the vector paths on WebAssembly SIMD) in build-native/wasm, written to
-#   bindings/wasm/dist/lizard.mjs and lizard.wasm: the C API and the codec's own exports (src/wasm.c), RaptorQ and zstd
+#   bindings/wasm/dist/lizard.mjs and lizard.wasm: the C API and the codec's own exports (src/wasm.c), Wirehair V3 and zstd
 #   inside. build/ob.mjs, the path the tree imports the codec by (sim/ob.mjs, the native generator), re-exports it;
 #   build/format.mjs, the format's arithmetic the C gives (gen/format.mjs: sim/ob.mjs's face reads it with no instance),
 #   and build/blocks.js, its blocks a frame by version as a classic script (a page's inline script before its first paint).
@@ -16,7 +16,7 @@
 # ./build.sh scalar   -> build/nosimd/lizard.mjs: the module with the codec's scalar twins in place of its vector paths, for a
 #   lab check that is not published (scripts/exp/simd_check.mjs)
 # ./build.sh verify   -> build/verify and build/verify-scalar, for a lab check that is not published (scripts/exp/points_check.mjs)
-# ./build.sh wirehair, ./build.sh zstd -> the default build (for build lines that still name them; the fountain is RaptorQ)
+# ./build.sh wirehair, ./build.sh zstd -> the default build (for build lines that still name them; the fountain is Wirehair V3)
 # ./build.sh native   -> the C compiled natively under ASan and UBSan, warnings on, nothing kept (a compile check)
 # ./build.sh app      -> ../lizard-web/app/, the installed web app (../lizard-web/pwa/build.mjs: content-addressed, its service worker; node only)
 # -ffp-contract=off (every target, CMakeLists.txt and core/CMakeLists.txt): the reference is exact (2026-09-24), and a
@@ -36,7 +36,7 @@ fi
 if [ "$1" = native ]; then
   # BLAKE3 for the transfer's hash (src/xfer.h): the official C with its x86-64 kernels (SSE4.1, AVX2), as
   # core/CMakeLists.txt builds it on this machine. No threads.
-  SRC="src/ldpc.c src/layout.c src/acquire.c src/fft.c src/rs.c src/fmt.c src/lizard_phy.c src/any.c src/xfer.c src/rq.c src/wasm.c vendor/blake3/blake3.c vendor/blake3/blake3_dispatch.c vendor/blake3/blake3_portable.c vendor/blake3/blake3_sse41_x86-64_unix.S vendor/blake3/blake3_avx2_x86-64_unix.S"
+  SRC="src/ldpc.c src/layout.c src/acquire.c src/fft.c src/rs.c src/fmt.c src/lizard_phy.c src/any.c src/xfer.c src/wasm.c vendor/blake3/blake3.c vendor/blake3/blake3_dispatch.c vendor/blake3/blake3_portable.c vendor/blake3/blake3_sse41_x86-64_unix.S vendor/blake3/blake3_avx2_x86-64_unix.S"
   B3="-Ivendor/blake3 -DBLAKE3_NO_SSE2 -DBLAKE3_NO_AVX512 -DBLAKE3_USE_NEON=0"
   gcc -O2 -g -ffp-contract=off -Wall -Wextra -fsanitize=address,undefined -Iinclude $B3 -c $SRC && rm -f ./*.o
   exit 0

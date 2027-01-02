@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
   }
   if (const auto renamed = slurp(dir + "/renamed.bin"); !renamed.empty()) {
     // ai: the same file from another sender (src/xfer.h xfer_same_file): its header in the stream's second half under
-    // ai: another name, the transfer kept, the file whole at the same block, filed under the first name
+    // ai: another sender name, the file description and the TOI unchanged
     XferRx rx(dir + "/store-renamed", log);
     printf("file stream, its second half's headers another sender's (another name):\n");
     Run r = feed(rx, renamed);
@@ -156,8 +156,8 @@ int main(int argc, char** argv) {
     {
       XferRx b(dir + "/store-renamed2", log);
       Run r2 = feed(b, std::vector<uint8_t>(renamed.begin() + half, renamed.end()));
-      expect(r2.p.done && slurp(r2.p.path) == file && r2.p.root == root && r2.p.name == "check-9MB-renamed.txt",
-             "the first half's folder resumed by the other sender's header: the file whole, filed under the name read");
+      expect(r2.p.done && slurp(r2.p.path) == file && r2.p.root == root && r2.p.name == "check-9MB.bin",
+             "the second sender resumes the same file in the first sender's folder");
     }
   }
   {

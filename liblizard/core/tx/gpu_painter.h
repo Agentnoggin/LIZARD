@@ -71,9 +71,9 @@ class GpuPainter {
   // ai: seq: the first frame's number: the frames go to slots seq mod depth() on (an encode never wraps the ring:
   // ai: count is at most depth() - seq mod depth()). out null: the frames stay on the device (the ring's readers take
   // ai: them there); else each is read back into out[f] as width() x side() grey.
-  // ai: test: the blocks are the test stream's (src/xfer.h stream_fill), and only their ids (each block's first five bytes) are read and
+  // ai: test: the blocks are the test stream's (src/xfer.h stream_fill), and only their ids (each block's first 12 bytes) are read and
   // ai: sent, 12 bytes a block packed (the bare id and the 48-bit TOI): PAINT makes each payload from its id on the device (BLAKE3, gpu/slang/src/send_paint.slang; 2026-11-15)
-  // ai: fill (2026-11-16, the sender's RaptorQ blocks on the GPU, gpu_stream.h): records what writes BLOCKS (blocksBuffer) into
+  // ai: fill (2026-11-16, the sender's Wirehair V3 blocks on the GPU, gpu_stream.h): records what writes BLOCKS (blocksBuffer) into
   // ai: the encode's own pass before PAINT, in place of the host's blocks (blocks then unread, may be null).
   double encode(const uint8_t* blocks, int count, int parity, std::vector<uint8_t>* out, uint64_t seq = 0, bool test = false,
                 const std::function<void(wg::Encoder&)>& fill = {});

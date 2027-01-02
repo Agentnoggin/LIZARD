@@ -20,10 +20,10 @@
 // + c] = (first block, first data slot, blocks, 0) of code c in CODES' order (0 blocks: a code the format has none of),
 // dims = (blocks, SD's words a symbol, symbols, c0 + 4 codes), pw the CRC's powers. Dispatch (blocks, 1, symbols):
 // frames x codes of an encode.
-// The test stream (the tools', src/xfer.h stream_fill, no part of the format): a test block's 460 payload bytes are
-// BLAKE3's extended output of its id's low five bytes (its source block and symbol), made here from the id alone
+// The test stream (the tools', src/xfer.h stream_fill, no part of the format): a test block's 364 payload bytes are
+// BLAKE3's extended output of its id's low six bytes (its source block and symbol), made here from the id alone
 // (dims.w's bit 31 set: the host writes the ids, packed in BLOCKS, 12 bytes a block, the bare id and the 48-bit TOI).
-// Output block t (64 bytes) is one compression of the root's only block (the id, its length 5, CHUNK_START | CHUNK_END |
+// Output block t (64 bytes) is one compression of the root's only block (the id, its length 6, CHUNK_START | CHUNK_END |
 // ROOT) at counter t, so eight lanes make the eight blocks side by side; the compression unrolled (b3out), the message
 // words that are always zero (all but the id's two) adding nothing.
 // Every workgroup variable is written before the barrier that precedes its reads.
@@ -44,7 +44,7 @@ groupshared uint scan[128];
 // a test block's stream, eight BLAKE3 output blocks
 groupshared uint stw[128];
 uint rotr(uint x, uint n) { return (x >> n) | (x << (32u - n)); }
-// output block t of BLAKE3(the id's five bytes) into stw[16 t .. 16 t + 15]
+// output block t of BLAKE3(the id's six bytes) into stw[16 t .. 16 t + 15]
 // BLAKE3's compression (seven rounds of the column and diagonal G steps, the message permuted between rounds), the
 // message all zeros but its first two words: m0 and m1 sit at words p0 and p1 of a round's message, which the
 // permutation moves (B3_INV, its inverse, maps a word's place to its next); a step adding a zero word adds none.
@@ -53,7 +53,7 @@ static const int B3_G[8][4] = { { 0, 4, 8, 12 }, { 1, 5, 9, 13 }, { 2, 6, 10, 14
 static const int B3_INV[16] = { 5, 8, 0, 2, 6, 11, 1, 4, 15, 12, 3, 9, 10, 7, 13, 14 };
 void b3out(uint m0, uint m1, uint t) {
   uint v[16] = { 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
-                 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, t, 0u, 5u, 11u };
+                 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, t, 0u, 6u, 11u };
   int p0 = 0, p1 = 1;
   [ForceUnroll] for (int r = 0; r < 7; r++) {
     [ForceUnroll] for (int g = 0; g < 8; g++) {
@@ -125,7 +125,7 @@ void main(uint3 wg : SV_GroupID, uint i : SV_GroupIndex) {
     // id), the block's words the id's three, then the stream's from word 3 (word w: stream bytes 4 w - 12 to 4 w - 9)
     uint ib = (r * P.sizes[0].x + b) * 3u;
     uint m0 = BLOCKS[ib];
-    uint m1 = BLOCKS[ib + 1u] & 0xffu;
+    uint m1 = BLOCKS[ib + 1u] & 0xffffu;
     if (i < 8u) { b3out(m0, m1, i); }
     GroupMemoryBarrierWithGroupSync();
     if (i == 0u) { packw[0] = m0; }

@@ -8,9 +8,9 @@
 // ai:               BLAKE3, and its other data blocks are then bad) and lizard-web/recv.mjs take (the dedupe: two rotating id
 // ai:               sets of 65,536, control ids always passed on, a test frame's blocks never; an id is its file's, by its
 // ai:               TOI, so nothing clears them but a Clear)
-// ai: The layouts are src/xfer.h's, with RaptorQ (src/rq.h) and BLAKE3 (liblizard/vendor/blake3); the transfer
+// ai: The layouts are src/xfer.h's, with Wirehair V3 (src/fountain.h) and BLAKE3 (liblizard/vendor/blake3); the transfer
 // ai: compresses nothing (a client packs a file as zstd frames before it, tx/pack.h; the description's compression says so).
-// ai: A solve (RaptorQ and BLAKE3 over a 16 MiB source block) is tens of ms: run inside the block() that completes the source block,
+// ai: A solve runs Wirehair V3 and BLAKE3 inside the block() call that completes the source block,
 // ai: or with solvers (2026-11-14, XferRx's: a physical core each) on a pool's thread, its result taken in by settle().
 // ai: Since 2026-10-22 a store that keeps transfers (store.h keeps, a file store) holds each in a folder of its own, and
 // ai: a transfer's header read again, by a later receiver on the same folder, resumes it (its verified source blocks with
@@ -90,7 +90,7 @@ struct XferProgress {
   // ai: counts with the camera stopped or not (2026-11-24: a paused receive's speed read 3.35 MB/s against about 4.6
   // ai: while it ran).
   double secs = 0;
-  // ai: counts, the web's names: rejected source blocks, headers refused, source blocks RaptorQ wanted a block
+  // ai: counts, the web's names: rejected source blocks, headers refused, source blocks Wirehair V3 wanted a block
   // ai: more than K for, solve ms; forwarded blocks handed to the worker (control ones in), doneAt how many had been
   // ai: when the file finished (0 before), held the blocks waiting for a header, queued those not yet taken, lost those
   // ai: the queue had no room for (the last two the threaded form's)

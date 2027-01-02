@@ -37,11 +37,9 @@ constexpr int P_SIZES = 0, P_DIMS = 4 * SLOTS, P_PW = 4 * SLOTS + 4, P_WORDS = 4
 constexpr int PAINT_THREADS = 128, CW_WORDS = 192, RSH_THREADS = 64, RSH_BAND = 32, CODES_MAX = 2, RSH_STRIP = 2 * 4 * RSH_THREADS + 8, G_WORDS = 20;
 // ai: a sub-channel's data coefficients (636 data slots, two a coefficient)
 constexpr int DCOEF = OB_FMT_SLOTS / LIZARD_STEP / 2;
-// ai: RaptorQ's blocks (src/send_rq_blocks.slang): TAB's layout (V0 to V3 at 0, 256, 512, 768; Deg at TAB_DEG; a plan's
-// ai: (K, K', J, W, P, P1) TAB_PLAN words apart from TAB_PLANS: gpu_stream.cpp) and a block's words in BLOCKS
-constexpr int TAB_DEG = 1024, TAB_PLANS = 1056, TAB_PLAN = 8, RQ_OUT_WORDS = BLOCK_BYTES / 4, RQ_SYM_VECS = BLOCK_BYTES / 16;
-static_assert(BLOCK_BYTES % 16 == 0 && RQ_SYM_VECS * 16 >= XFER_PAYLOAD && RQ_SYM_VECS <= 32, "a symbol in SYM's whole uint4s, a lane each");
-static_assert(RQ_OUT_WORDS * 4 == BLOCK_BYTES, "the RQ blocks kernel writes a block as the paint reads it");
+static_assert(BLOCK_BYTES == 384 && XFER_PAYLOAD == 364 && XFER_ID_BYTES == 12,
+              "send_wh_blocks.slang writes 94 words per block at a 96-word stride");
+
 
 // ai: A sender's module: its name (send_<k>: the painter loads spv/<name>.spv, the web's encoder SEND_WGSL[<k>]), its
 // ai: recipe, the stage the web runs it at ("" where only the native hosts run it) and whether the native hosts do
@@ -58,7 +56,7 @@ inline std::string uDef(int v) { return std::to_string(v) + "u"; }
 int discRowsAt(int n);
 inline std::string iDef(int v) { return std::to_string(v); }
 
-// ai: Every module, in gen's order: paint, rsh in its two forms, RaptorQ's blocks (native alone), each picture size's
+// ai: Every module, in gen's order: paint, rsh in its two forms, Wirehair V3's blocks, each picture size's
 // ai: irows, ipic and ipic's frame form (the copy form's), then the web's present (a render pipeline's two stages, the
 // ai: web's alone)
 inline std::vector<Module> modules() {
@@ -70,7 +68,8 @@ inline std::vector<Module> modules() {
        "compute"},
       {"send_rsh", "send_rsh.slang", {{"BORDER_ONLY", "0"}, {"LANES", iDef(RSH_THREADS)}, {"BAND", uDef(RSH_BAND)}, {"STRIP", uDef(RSH_STRIP)}, {"CODES_MAX", uDef(CODES_MAX)}}, "compute"},
       {"send_rshBorder", "send_rsh.slang", {{"BORDER_ONLY", "1"}, {"LANES", iDef(RSH_THREADS)}}, "compute"},
-      {"send_rqBlocks", "send_rq_blocks.slang", {{"TAB_DEG", uDef(TAB_DEG)}, {"TAB_PLANS", uDef(TAB_PLANS)}, {"TAB_PLAN", uDef(TAB_PLAN)}, {"OUT_WORDS", uDef(RQ_OUT_WORDS)}, {"SYM_VECS", uDef(RQ_SYM_VECS)}, {"BLOCK_WORDS", uDef(plan::PAYLOAD / 4)}}, ""},
+      {"send_schedule", "send_schedule.slang", {}, "compute"},
+      {"send_whBlocks", "send_wh_blocks.slang", {}, "compute"},
   };
   for (int s = 0; s < LIZARD_NPICTURES; s++) {
     const int n = LIZARD_PICTURES[s];

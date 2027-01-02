@@ -27,6 +27,7 @@
 #elif defined(__APPLE__)
 #include <sys/sysctl.h>
 #elif defined(__linux__)
+#include <sched.h>
 #include <unistd.h>
 #include <fstream>
 #endif
@@ -51,40 +52,48 @@ namespace lizard {
 namespace {
 constexpr uint32_t PAYLOAD = XFER_PAYLOAD;
 constexpr uint32_t CONTROL = XFER_CONTROL, CONTROL_EVERY = 189;   // ai: (63 until 2026-11-21, with the manifest)
-constexpr xfer_id_t ID_HEADER = XFER_ID_HEADER;
-xfer_id_t idOf(uint32_t c, uint32_t s) { return xfer_id(c, s); }
-// ai: the carousel's draws (mix32, xorshift): murmur3's finaliser, a word's bits mixed; xorshift32, a
-// ai: state that must not be 0
 uint32_t mix32(uint32_t x) { x ^= x >> 16; x *= 0x85ebca6bu; x ^= x >> 13; x *= 0xc2b2ae35u; x ^= x >> 16; return x; }
-// ai: A source block's symbols, pass by pass (2026-11-15): its v-th is the (v mod 2^24)-th of pass v >> 24 under a keyed
-// ai: shuffle of the 2^24 ids (four Feistel rounds over two 12-bit halves, the round function mix32), the pass's key
-// ai: drawn from the source block's (the seed's) and the pass. Every id once a pass and each pass in an order of its own, so a
-// ai: receiver never meets the same ids at the same times twice: with consecutive ids from a start (until 2026-11-15)
-// ai: each pass repeated the last, and someone back a whole number of passes later (a kiosk looping one file, a pass of
-// ai: a one-source block file about 19 minutes at the 2:1 sender's rate), watching the stretch they had watched, held every
-// ai: id it showed.
+// Each pass permutes all 32-bit IDs with four Feistel rounds on 16-bit halves.
+// A fresh pass key changes the order when a looping broadcast wraps. The
+// reverse permutation locates the requested packet in the disk spill.
 uint32_t passKey(uint32_t sbKey, uint64_t pass) { return mix32(sbKey ^ mix32(static_cast<uint32_t>(pass) * 0x85ebca6bu + 0x27d4eb2fu)); }
-uint32_t shuffle24(uint32_t key, uint32_t k) {
-  uint32_t l = k >> 12 & 0xfff, r = k & 0xfff;
+uint32_t shuffle32(uint32_t key, uint32_t k) {
+  uint32_t l = k >> 16, r = k & 0xffffu;
   for (uint32_t i = 0; i < 4; i++) {
     const uint32_t t = r;
-    r = l ^ (mix32(key ^ i * 0x9e3779b9u ^ r) & 0xfff);
+    r = l ^ (mix32(key ^ i * 0x9e3779b9u ^ r) & 0xffffu);
     l = t;
   }
-  return l << 12 | r;
+  return l << 16 | r;
 }
-uint32_t unshuffle24(uint32_t key, uint32_t e) {
-  uint32_t l = e >> 12 & 0xfff, r = e & 0xfff;
+uint32_t unshuffle32(uint32_t key, uint32_t e) {
+  uint32_t l = e >> 16, r = e & 0xffffu;
   for (uint32_t i = 4; i-- > 0;) {
     const uint32_t t = l;
-    l = r ^ (mix32(key ^ i * 0x9e3779b9u ^ l) & 0xfff);
+    l = r ^ (mix32(key ^ i * 0x9e3779b9u ^ l) & 0xffffu);
     r = t;
   }
-  return l << 12 | r;
+  return l << 16 | r;
 }
-uint32_t esiOf(uint32_t sbKey, uint64_t v) { return shuffle24(passKey(sbKey, v >> 24), static_cast<uint32_t>(v) & 0xffffffu); }
-uint32_t xorshift(uint32_t& s) { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
-uint32_t nonzero(uint32_t s) { return s ? s : 0x9e3779b9u; }
+uint32_t esiOf(uint32_t sbKey, uint64_t v) { return shuffle32(passKey(sbKey, v >> XFER_ESI_BITS), static_cast<uint32_t>(v)); }
+// Permute the next power of two, walking past unused entries. Each round
+// consists of bijections modulo that power, so the walk always returns to
+// the requested range. Shared with send_schedule.slang.
+uint32_t bounded(uint32_t x, uint32_t n, uint32_t key) {
+  if (n <= 1) return 0;
+  uint32_t mask = n - 1;
+  mask |= mask >> 1; mask |= mask >> 2; mask |= mask >> 4;
+  mask |= mask >> 8; mask |= mask >> 16;
+  do {
+    x = ((x ^ key) * 0x9e3779b1u) & mask;
+    x ^= x >> 4;
+    x = (x * 0x85ebca6bu + (key >> 16)) & mask;
+    x ^= x >> 2;
+    x = (x * 0xc2b2ae35u + (key >> 8)) & mask;
+    x ^= x >> 1;
+  } while (x >= n);
+  return x;
+}
 
 // ai: The prepare's workers: one a physical core, not a hardware thread (2026-11-06, 1 GiB on the 9950X, 16 cores of
 // ai: 2 threads: 16 workers 0.46 s random and 1.09 s compressible, 32 workers 0.62 and 1.18 s at twice the CPU time;
@@ -110,15 +119,19 @@ unsigned countCores() {
   size_t len = sizeof c;
   if (!sysctlbyname("hw.physicalcpu", &c, &len, nullptr, 0) && c > 0) n = static_cast<unsigned>(c);
 #elif defined(__linux__)
-  // ai: the online CPUs' distinct sibling sets (an offline CPU has no topology)
+  // Count only sibling sets available to this process, including under taskset.
+  cpu_set_t allowed;
+  const bool pinned = sched_getaffinity(0, sizeof allowed, &allowed) == 0;
   std::set<std::string> cores;
-  const long conf = sysconf(_SC_NPROCESSORS_CONF);
+  const long conf = pinned ? CPU_SETSIZE : sysconf(_SC_NPROCESSORS_CONF);
   for (long i = 0; i < conf; i++) {
+    if (pinned && !CPU_ISSET(i, &allowed)) continue;
     std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(i) + "/topology/thread_siblings_list");
     std::string list;
     if (f >> list) cores.insert(list);
   }
   n = static_cast<unsigned>(cores.size());
+  if (!n && pinned) n = static_cast<unsigned>(CPU_COUNT(&allowed));
 #endif
   return n ? n : std::max(1u, std::thread::hardware_concurrency());
 }
@@ -129,10 +142,10 @@ int pickLog2(uint64_t length, int k) {
   const int f = xfer_sb_log2_for(length);
   return f < 0 ? XFER_LOG2_MAX : f;
 }
-// ai: source block c's RaptorQ encoder over its own bytes (src/rq.h)
-rq_enc_t* encoderOf(const uint8_t* plain, size_t len, uint32_t T = PAYLOAD) {
-  rq_enc_t* e = rq_enc_new(plain, len, T);
-  if (!e) throw std::runtime_error("RaptorQ encoder: out of memory");
+// ai: source block c's Wirehair V3 encoder over its own bytes (src/fountain.h)
+wh_enc_t* encoderOf(const uint8_t* plain, size_t len, const wh_plan_t* plan) {
+  wh_enc_t* e = wh_enc_new(plain, len, plan);
+  if (!e) throw std::runtime_error("Wirehair V3 encoder initialization failed");
   return e;
 }
 // ai: The spill's file (xfer_tx.h): made in dir and unlinked at once (POSIX), deleted on close (Windows), `bytes` long;
@@ -237,8 +250,26 @@ XferTx::XferTx(const uint8_t* data, Reader read, uint64_t length, const std::str
   if (xfer_header_init(&h, length, sbLog2)) throw std::runtime_error("the file is too large for source blocks of 2^" + std::to_string(sbLog2) + " bytes");
   const uint32_t C = static_cast<uint32_t>((length + size_ - 1) / size_);
   sourceBlocks_ = C;
-  len_.resize(C); K_.resize(C); enc_.resize(C); key_.assign(C, 0); cnt_.assign(C, 0);
-  for (uint32_t c = 0; c < C; c++) { len_[c] = size_t(std::min<uint64_t>(size_, length - uint64_t(c) * size_)); K_[c] = uint32_t((len_[c] + PAYLOAD - 1) / PAYLOAD); }
+  len_.resize(C); K_.resize(C); enc_.resize(C);
+  for (uint32_t c = 0; c < C; c++) { len_[c] = size_t(std::min<uint64_t>(size_, length - uint64_t(c) * size_)); K_[c] = xfer_symbols(len_[c]); }
+  if (C) {
+    rounds_ = tailWeight_ = K_.front();
+    if (K_.back() < rounds_) {
+      // Give every chunk the same loss margin in units of sqrt(K). Giving
+      // the margin to the tail alone keeps sending it after it has finished.
+      // Normalize to one visit per full chunk per round. Tiny tails still
+      // get at least 64 visits per cycle when there are that many rounds.
+      const auto target = [](uint32_t k) { return k + 2 * std::sqrt(double(k)); };
+      const auto visits = uint32_t(std::ceil(rounds_ * target(K_.back()) / target(rounds_)));
+      tailWeight_ = std::min(rounds_, std::max(64u, visits));
+    }
+  }
+  // Only the full chunks share geometry. V3's small direct plans do not
+  // materialize the table needed by a GPU stream.
+  if (C >= 2 && len_[1] == size_ && size_ > 32 * PAYLOAD) {
+    plan_.reset(wh_plan_new(size_));
+    if (!plan_) throw std::runtime_error("Wirehair V3 plan initialization failed");
+  }
   if (!spillDir.empty() && C) {
     // ai: the spill's slots: three segments a source block of a quarter of its blocks, at least 64
     seg_.resize(C); off_.resize(C); base_.resize(C); segBase_.resize(C); taken_.assign(C, 0);
@@ -305,7 +336,7 @@ XferTx::XferTx(const uint8_t* data, Reader read, uint64_t length, const std::str
   headed_ = true;
   writeHeader();
 #ifdef LIZ_TX_THREADS
-  if (spill_ >= 0) spillThread_ = std::thread([this] { spiller(); });
+  if (spill_ >= 0) spillThread_ = std::thread([this] { workerStarted(); spiller(); });
 #endif
   if (defer && C) return;   // ai: makeOnCpu makes them
   making_ = true;
@@ -313,7 +344,7 @@ XferTx::XferTx(const uint8_t* data, Reader read, uint64_t length, const std::str
   // ai: the source blocks made behind the constructor, a worker a physical core; on this thread where no other can start
   // ai: (the plain wasm module has no threads), every source block then before it returns
 #ifdef LIZ_TX_THREADS
-  for (uint32_t w = 0; w < W; w++) try { workers_.emplace_back([this] { work(); }); } catch (const std::system_error&) { break; }
+  for (uint32_t w = 0; w < W; w++) try { workers_.emplace_back([this] { workerStarted(); work(); }); } catch (const std::system_error&) { break; }
 #endif
   if (workers_.empty()) { work(); const std::string f = fault(); if (!f.empty()) throw std::runtime_error(f); buildCarousel(); }
 }
@@ -389,15 +420,12 @@ bool XferTx::reseed(uint32_t seed) {
   return true;
 }
 
-// ai: Source block c's first symbol mix32(seed ^ (c + 1) 0x9e3779b1) in the symbols' 24 bits;
-// ai: the rounds' generator from mix32(seed ^ 0x5bd1e995); each frame's shuffle from mix32((frame + 1) 0x9e3779b1 ^ seed);
+// ai: Source block c's permutation key mix32(seed ^ (c + 1) 0x9e3779b1);
+// Round order and frame order are indexed directly by their counters.
 // ai: the session's TOI from it (writeHeader, sessionToi); the file's TOI its description's (writeHeader, once the root is known)
 void XferTx::seedWith(uint32_t seed) {
   seed_s_ = seed;
-  for (uint32_t c = 0; c < sourceBlocks_; c++) key_[c] = mix32(seed ^ (c + 1) * 0x9e3779b1u);
-  if (!base_.empty()) std::copy(key_.begin(), key_.end(), base_.begin());   // ai: the spill's: a segment's symbols drawn by it
-  rs_ = nonzero(mix32(seed ^ 0x5bd1e995u));
-  if (carouselBuilt_) { i_ = 0; newRound(); }
+  for (uint32_t c = 0; c < base_.size(); c++) base_[c] = mix32(seed ^ (c + 1) * 0x9e3779b1u);
   if (headed_) writeHeader();
 }
 
@@ -433,20 +461,12 @@ void XferDesc::block(xfer_id_t id, uint8_t* out) const {
   if (xfer_id_sbn(id) == CONTROL && !xfer_id_esi(id)) std::memcpy(out, header, PAYLOAD); else std::memset(out, 0, PAYLOAD);
 }
 
-// ai: The round's order: every source block once (each takes the round's visit by its weight, next), Fisher-Yates from the
-// ai: rounds' generator, so a round's places hold no source block from one round to the next
-void XferTx::newRound() {
-  perm_.resize(sourceBlocks_);
-  std::iota(perm_.begin(), perm_.end(), 0u);
-  for (uint32_t i = sourceBlocks_; i > 1; i--) std::swap(perm_[i - 1], perm_[xorshift(rs_) % i]);
-}
-
-// ai: Source block c: a RaptorQ encoder over its bytes (a source block of one block too: K = 1). Its slots written, then ready_.
+// ai: Source block c: a Wirehair V3 encoder over its bytes (a source block of one block too: K = 1). Its slots written, then ready_.
 void XferTx::make(uint32_t c) {
-  std::unique_ptr<rq_enc_t, EncFree> enc;
+  std::unique_ptr<wh_enc_t, EncFree> enc;
   {
     std::vector<uint8_t> buf;   // ai: the source block read (read_), let go once its encoder is made
-    enc.reset(encoderOf(bytesOf(c, buf), len_[c]));
+    enc.reset(encoderOf(bytesOf(c, buf), len_[c], len_[c] == size_ ? plan_.get() : nullptr));
   }
   if (sink_) {
     // ai: the GPU streams its blocks (gpu_stream.h): the encoder handed over, then let go
@@ -490,58 +510,31 @@ std::string XferTx::fault() const {
   return fault_;
 }
 
-// ai: the carousel (Carousel's constructor), once every source block is made: a round visits every source block of the most blocks
-// ai: once; a source block of fewer in proportion to its blocks, plus 2 sqrt(K) visits a cycle and at least 64. The symbols a
-// ai: source block sent while the others were made go on (cnt_), so none is sent twice. Each round visits the source blocks in an order
-// ai: of its own (newRound).
-std::vector<uint32_t> XferTx::weights() const {
-  std::vector<uint32_t> w;
-  const uint32_t mx = sourceBlocks_ ? *std::max_element(K_.begin(), K_.end()) : 0;
-  for (uint32_t c = 0; c < sourceBlocks_; c++) {
-    const uint32_t k = K_[c];
-    w.push_back(k >= mx ? mx : std::min(mx, std::max<uint32_t>(64, k + static_cast<uint32_t>(std::ceil(2 * std::sqrt(static_cast<double>(k)))))));
-  }
-  return w;
-}
-
 uint32_t XferTx::cycleWhenMade() const {
-  if (!made()) return 0;   // ai: (made_'s acquire: K_ written before it; scheduled_ and cycle_ are the painters' thread's)
-  uint32_t cycle = 0;
-  for (uint32_t v : weights()) cycle += v;
-  return cycle;
+  if (!sourceBlocks_ || !made()) return 0;
+  return (sourceBlocks_ - 1) * rounds_ + tailWeight_;
 }
 
 void XferTx::buildCarousel() {
   carouselBuilt_ = true;
-  const uint32_t C = sourceBlocks_;
-  acc_.assign(C, 0);
-  max_ = C ? *std::max_element(K_.begin(), K_.end()) : 0;
-  w_ = weights();
-  uint32_t cycle = 0;
-  for (uint32_t v : w_) cycle += v;
+  const uint32_t cycle = cycleWhenMade();
   // ai: the session header on a control slot about every eighth of a cycle (frameIds), CONTROL_EVERY data blocks apart
   // ai: at most
   every_ = std::max<uint32_t>(1, std::min<uint32_t>(CONTROL_EVERY, cycle / 8));
-  i_ = 0; since_ = UINT32_MAX;
-  newRound();
+  since_ = UINT32_MAX;
   cycle_ = cycle;
 }
 
-// ai: A frame before every source block is made: the header alone. The start-up is taken whole before any data block goes (2026-11-16):
-// ai: every source block then starts the carousel level. Frames that carried the source blocks made so far, in turn, left the source blocks made first ahead
-// ai: for the whole transfer while the file waited on the last made (a 64 GiB run with frames at 430 a second: about 3%
-// ai: of its symbols past the file's, the source blocks spread about fifteen times wider than its losses alone spread them).
-// ai: The source blocks are made a worker a physical core, so the wait is short.
-void XferTx::warm(xfer_id_t* out, int n) { std::fill(out, out + n, ID_HEADER); }
-
-void XferTx::EncFree::operator()(rq_enc_t* e) const { rq_enc_free(e); }
+void XferTx::EncFree::operator()(wh_enc_t* e) const { wh_enc_free(e); }
 
 // ai: Segment n of source block c (its symbols esiOf(base, v) for v in [n seg, (n + 1) seg)) into slot n mod 3
-void XferTx::writeSegment(uint32_t c, const rq_enc_t* enc, uint64_t n, uint32_t base) {
+void XferTx::writeSegment(uint32_t c, const wh_enc_t* enc, uint64_t n, uint32_t base) {
   const uint32_t L = seg_[c];
   std::vector<uint8_t> buf(static_cast<size_t>(L) * PAYLOAD);
-  for (uint32_t k = 0; k < L; k++)
-    rq_enc_symbol(enc, esiOf(base, n * L + k), buf.data() + static_cast<size_t>(k) * PAYLOAD);
+  std::vector<uint32_t> ids(L);
+  for (uint32_t k = 0; k < L; k++) ids[k] = esiOf(base, n * L + k);
+  if (wh_enc_batch(enc, ids.data(), L, buf.data(), PAYLOAD))
+    throw std::runtime_error("Wirehair V3 spill emission failed");
   if (!spillIo(spill_, off_[c] + (n % 3) * L * uint64_t{PAYLOAD}, buf.data(), buf.size(), true))
     throw std::runtime_error("the spill's file could not be written");
 }
@@ -563,7 +556,7 @@ void XferTx::spiller() {
     const uint32_t c = a.first;
     try {
       std::vector<uint8_t> buf;
-      std::unique_ptr<rq_enc_t, EncFree> enc(encoderOf(bytesOf(c, buf), len_[c]));
+      std::unique_ptr<wh_enc_t, EncFree> enc(encoderOf(bytesOf(c, buf), len_[c], len_[c] == size_ ? plan_.get() : nullptr));
       buf = {};
       writeSegment(c, enc.get(), a.second, base);
     } catch (const std::exception& x) {
@@ -595,52 +588,107 @@ void XferTx::took(uint32_t c) {
   }
 }
 
-xfer_id_t XferTx::next() {
-  uint32_t c;
-  for (;;) {
-    if (i_ >= sourceBlocks_) { i_ = 0; newRound(); }
-    c = perm_[i_++];
-    if ((acc_[c] += w_[c]) >= max_) { acc_[c] -= max_; break; }
-  }
-  const uint32_t s = esiOf(key_[c], cnt_[c]++);   // ai: past 2^24 a source block, a pass in a new order (esiOf)
-  took(c);
-  return idOf(c, s);
+PacketFrame PacketFrame::test(uint64_t first, xfer_toi_t object, uint32_t fresh) {
+  PacketFrame p;
+  p.roundLo = uint32_t(first); p.roundHi = uint32_t(first >> 32);
+  p.tailLo = uint32_t(object); p.tailHi = uint32_t(object >> 32);
+  p.data = p.fresh = fresh;
+  return p;
+}
+
+PacketFrame XferTx::reserveFrame(uint32_t fresh) {
+  PacketFrame p;
+  p.fresh = fresh;
+  p.rounds = std::max(1u, rounds_);
+  p.weight = tailWeight_;
+  p.full = sourceBlocks_ ? sourceBlocks_ - 1 : 0;
+  p.seed = seed_s_;
+  p.toi = (uint32_t(toi_) & 0xffffu) | (uint32_t(headerToi()) << 16);
+  if (!fresh) return p;
+  p.frame = uint32_t(frame_++);
+  if (!sourceBlocks_) return p;
+  if (!carouselBuilt_ && made()) buildCarousel();
+  if (!carouselBuilt_) return p;
+
+  // Keep the header interval odd so a camera seeing every other frame
+  // sees the header in both phases. The shader chooses its actual slot.
+  const uint32_t per = std::max(1u, fresh - 1);
+  const uint32_t period = ((every_ + per - 1) / per) | 1u;
+  const bool control = (since_ == UINT32_MAX || ++since_ >= period) && fresh > 1;
+  if (control) since_ = 0;
+  p.data = fresh - uint32_t(control);
+  // With a fixed frame size the GPU can derive every later header in
+  // the batch from its period and distance to the next control slot.
+  if (fresh > 1) p.due = period | ((control ? 0u : period - since_) << 16);
+
+  // Completed rounds r consume floor(r * cycle / rounds) data slots.
+  // Split at a cycle boundary first to avoid overflow for long broadcasts.
+  const uint32_t cycle = p.full * rounds_ + tailWeight_;
+  const uint64_t cycles = cursor_ / cycle, pos = cursor_ % cycle;
+  const uint64_t r = ((pos + 1) * rounds_ - 1) / cycle;
+  const uint64_t scaled = r * tailWeight_;
+  const uint64_t round = cycles * rounds_ + r, tail = cycles * tailWeight_ + scaled / rounds_;
+  p.roundLo = uint32_t(round); p.roundHi = uint32_t(round >> 32);
+  p.tailLo = uint32_t(tail); p.tailHi = uint32_t(tail >> 32);
+  p.phase = uint32_t(scaled % rounds_);
+  p.offset = uint32_t(pos - r * p.full - scaled / rounds_);
+  cursor_ += p.data;
+  return p;
+}
+
+xfer_id_t PacketFrame::id(uint32_t rank) const {
+  if (!rounds) return ((uint64_t(roundHi) << 32) | roundLo) + rank;
+  if (!data) return XFER_ID_HEADER;
+  const uint32_t slot = bounded(rank, fresh, mix32((frame + 1) * 0x9e3779b1u ^ seed));
+  if (slot == data) return XFER_ID_HEADER;
+  const uint64_t x = uint64_t(offset) + slot;
+  const uint64_t delta = ((x + 1) * rounds - 1 - phase) / (full * rounds + weight);
+  const uint64_t scaled = phase + delta * weight;
+  const uint64_t tails = scaled / rounds;
+  const uint32_t n = full + uint32_t(scaled % rounds + weight >= rounds);
+  const uint32_t index = uint32_t(x - delta * full - tails);
+  const uint64_t round = ((uint64_t(roundHi) << 32) | roundLo) + delta;
+  const uint32_t c = bounded(index, n, mix32(seed ^ uint32_t(round) ^ 0x5bd1e995u));
+  const uint64_t v = c == full ? ((uint64_t(tailHi) << 32) | tailLo) + tails : round;
+  return xfer_id(c, esiOf(mix32(seed ^ (c + 1) * 0x9e3779b1u), v));
 }
 
 void XferTx::frameIds(xfer_id_t* out, int n) {
-  if (!sourceBlocks_) { std::fill(out, out + n, ID_HEADER); frame_++; return; }   // ai: an empty file is its header
-  if (!carouselBuilt_ && made()) buildCarousel();
-  if (!carouselBuilt_) warm(out, n);
-  else {
-    // ai: A control block every P frames, P odd (2026-11-18): the frames that carry every_ data blocks between controls,
-    // ai: rounded up to an odd count, every control block the header (no manifest since 2026-11-21), so the header's
-    // ai: frames are an odd count apart. A camera taking every other frame, in either
-    // ai: phase, then meets the header. Before, a control block every frame (116 blocks a frame at 2:1, every_ at most
-    // ai: 63) alternated header and manifest, so the header rode every other frame alone and a camera in step with the
-    // ai: other half never met it; with one code (58), a control every second frame, so that half met no control block
-    // ai: at all (a stream file's odd frames alone, 2026-11-18, research/build/stream-ui-2026-11-18).
-    int first = 0;
-    const uint32_t per = static_cast<uint32_t>(std::max(1, n - 1));
-    const uint32_t P = ((every_ + per - 1) / per) | 1u;
-    if ((since_ == UINT32_MAX || ++since_ >= P) && n > 1) {
-      out[first++] = ID_HEADER;
-      since_ = 0;
+  if (n <= 0) return;
+  const auto p = reserveFrame(uint32_t(n));
+  for (int k = 0; k < n; ++k) {
+    out[k] = p.id(k);
+    if (spill_ >= 0 && xfer_id_sbn(out[k]) != CONTROL) took(xfer_id_sbn(out[k]));
+  }
+}
+
+int XferTx::blocks(const xfer_id_t* ids, int count, uint8_t* out) const {
+  // Keep adjacent repairs together for Wirehair's vector sampler. A batch
+  // needs count * stride bytes after the first header, so leave the final
+  // record to the single-packet path. No scratch payloads or extra copies.
+  uint32_t symbols[128];
+  int data = 0;
+  for (int i = 0; i < count;) {
+    const uint32_t c = xfer_id_sbn(ids[i]);
+    int n = 1;
+    if (c < sourceBlocks_ && spill_ < 0) {
+      while (n < 128 && n < count - i - 1 && xfer_id_sbn(ids[i + n]) == c) ++n;
     }
-    for (int k = first; k < n; k++) out[k] = next();
+    for (int j = 0; j < n; ++j) {
+      const auto id = ids[i + j];
+      uint8_t* record = out + j * XFER_BLOCK;
+      xfer_id_put(record, id);
+      xfer_toi_put(record, toiFor(id));
+      symbols[j] = xfer_id_esi(id);
+    }
+    if (n == 1) block(ids[i], out + XFER_ID_BYTES);
+    else if (wh_enc_batch(enc_[c].get(), symbols, n, out + XFER_ID_BYTES, XFER_BLOCK))
+      throw std::runtime_error("Wirehair V3 packet emission failed");
+    if (c < sourceBlocks_) data += n;
+    i += n;
+    out += n * XFER_BLOCK;
   }
-  // ai: Fisher-Yates over every slot, the control block's too, from a generator seeded by the frame count and the seed
-  // ai: (xorshift32).
-  // ai: Until 2026-10-10 the control block kept slot 0 and only the data slots were shuffled: slot 0 is block 0, on
-  // ai: the innermost sub-channel, which since the rate profile carries the 6/7 code and decodes for some contents
-  // ai: never (the header among them), so a file's header stopped arriving and its transfer starved (STATUS
-  // ai: "A file's header pinned to slot 0").
-  uint32_t s = nonzero(mix32(((frame_ + 1) * 0x9e3779b1u) ^ seed_s_));
-  for (int i = n - 1; i > 0; i--) {
-    s ^= s << 13; s ^= s >> 17; s ^= s << 5;
-    const int j = static_cast<int>(s % static_cast<uint32_t>(i + 1));
-    std::swap(out[i], out[j]);
-  }
-  frame_++;
+  return data;
 }
 
 void XferTx::block(xfer_id_t id, uint8_t* out) const {
@@ -650,27 +698,27 @@ void XferTx::block(xfer_id_t id, uint8_t* out) const {
     std::memcpy(out, header_, PAYLOAD);   // ai: the file's
     return;
   }
-  std::memset(out, 0, PAYLOAD);
-  if (c >= sourceBlocks_ || !ready_[c].load(std::memory_order_acquire)) return;   // ai: frameIds names only source blocks made
+  if (c >= sourceBlocks_ || !ready_[c].load(std::memory_order_acquire)) { std::memset(out, 0, PAYLOAD); return; }
   if (spill_ >= 0) {
     // ai: the spill: the symbol's count v (the newest named with id s: its place in the last named's pass, or in the
     // ai: pass before where that comes after the last named; a frame's ids are all of its last segment or the one
     // ai: before), its segment n, read from slot n mod 3 once written. An id named twice in those segments (once either
     // ai: side of a pass's end: each pass names every id) maps to its later naming, the same ESI and so the same bytes,
     // ai: in a segment still kept (research/build/idorder-2026-11-15/spill_map_check.cpp).
-    const uint64_t last = taken_[c] - 1, p = last >> 24;
-    uint64_t v = p << 24 | unshuffle24(passKey(base_[c], p), s);
-    if (v > last && p) v = (p - 1) << 24 | unshuffle24(passKey(base_[c], p - 1), s);
+    const uint64_t last = taken_[c] - 1, p = last >> XFER_ESI_BITS;
+    uint64_t v = p << XFER_ESI_BITS | unshuffle32(passKey(base_[c], p), s);
+    if (v > last && p) v = (p - 1) << XFER_ESI_BITS | unshuffle32(passKey(base_[c], p - 1), s);
     const uint64_t n = v / seg_[c];
     {
       std::unique_lock<std::mutex> l(spillMu_);
       spillCv_.wait(l, [&] { return stop_.load() || have_[c] >= static_cast<int64_t>(n); });
-      if (have_[c] < static_cast<int64_t>(n)) return;   // ai: stopped (a failure is fault()'s): zeros
+      if (have_[c] < static_cast<int64_t>(n)) { std::memset(out, 0, PAYLOAD); return; }   // ai: stopped (a failure is fault()'s): zeros
     }
     if (!spillIo(spill_, off_[c] + ((n % 3) * seg_[c] + v % seg_[c]) * uint64_t{PAYLOAD}, out, PAYLOAD, false)) std::memset(out, 0, PAYLOAD);
     return;
   }
-  if (enc_[c]) rq_enc_symbol(enc_[c].get(), s, out);
+  if (!enc_[c]) { std::memset(out, 0, PAYLOAD); return; }
+  if (wh_enc_symbol(enc_[c].get(), s, out)) throw std::runtime_error("Wirehair V3 packet emission failed");
 }
 
 

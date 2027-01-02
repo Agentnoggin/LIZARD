@@ -275,7 +275,7 @@ int ob_test_crc_gate_out(const float *est, float *blk_est, float *bar, uint8_t *
 // ---- The transfer (xfer.h): the block id, the session header, the file's check, BLAKE3 ----
 // The C functions with plain arguments are exported as they are (xfer_root_check, xfer_root, xfer_sb_cv,
 // xfer_b3_hash); these wrap the rest for JS. A uint32 comes back as a signed int32, so JS
-// reads it with >>> 0; a block's bare id (its source block and symbol, 40 bits), a TOI (48 bits, xfer.h) and lengths past
+// reads it with >>> 0; a block's bare id (its source block and symbol, 48 bits), a TOI (48 bits, xfer.h) and lengths past
 // 2^32 cross as doubles, exact to 2^53.
 
 // The layout's numbers, so the JS keeps no copy: id bytes, payload bytes, symbol bits, source block bits, the control
@@ -288,11 +288,11 @@ void xfer_layout(int32_t *out) {
   for (unsigned i = 0; i < sizeof v / sizeof *v; i++) out[i] = v[i];
 }
 double xfer_id_of(uint32_t sbn, uint32_t symbol) { return (double)xfer_id(sbn, symbol); }
-// The test stream's payload for a block id (xfer.h stream_fill), the id a double (40 bits, exact).
-void stream_fill_of(double id, uint8_t *out, uint32_t len) { stream_fill(id >= 0 && id < 1099511627776.0 ? (uint64_t)id : 0, out, len); }
+// The test stream's payload for a block id (xfer.h stream_fill), the id a double (48 bits, exact).
+void stream_fill_of(double id, uint8_t *out, uint32_t len) { stream_fill(id >= 0 && id < (double)(1ull << (8 * XFER_ID_BARE_BYTES)) ? (uint64_t)id : 0, out, len); }
 // 1 where payload is the test stream's for the id (xfer.h stream_matches: a file's block stops at its first 64 bytes)
-int stream_matches_of(double id, const uint8_t *payload, uint32_t len) { return stream_matches(id >= 0 && id < 1099511627776.0 ? (uint64_t)id : 0, payload, len); }
-int xfer_kind_of(double id) { return id >= 0 && id < 1099511627776.0 ? xfer_id_kind((xfer_id_t)id) : XFER_KIND_RESERVED; }
+int stream_matches_of(double id, const uint8_t *payload, uint32_t len) { return stream_matches(id >= 0 && id < (double)(1ull << (8 * XFER_ID_BARE_BYTES)) ? (uint64_t)id : 0, payload, len); }
+int xfer_kind_of(double id) { return id >= 0 && id < (double)(1ull << (8 * XFER_ID_BARE_BYTES)) ? xfer_id_kind((xfer_id_t)id) : XFER_KIND_RESERVED; }
 
 // ai: a description's fields from the JS's: the length (a double, exact to 2^53), sb_log2, the root
 static int desc_of(xfer_header_t *h, double length, int sb_log2, const uint8_t *root) {
@@ -399,7 +399,7 @@ int lizard_format_json(char *out, int cap) {
     at = jput(out, cap, at, b);
   }
   /* ai: a block's id (src/xfer.h): its bytes, the symbol's bits under the source block's, the control source block, the
-   * ai: TOI's first byte and its bytes; a sender's source block size where it names none (2^24) */
+   * ai: TOI's first byte and its bytes; a sender's source block size where it names none (2^26) */
   snprintf(b, sizeof b, "\"ID_BYTES\":%d,\"ESI_BITS\":%d,\"CONTROL\":%d,\"ID_TOI\":%d,\"TOI_BYTES\":%d,\"LOG2_DEFAULT\":%d,\"DELAY_MAX\":%d,\"RINGS\":[",
            XFER_ID_BYTES, XFER_ESI_BITS, XFER_CONTROL, XFER_ID_TOI, XFER_TOI_BYTES, XFER_LOG2_DEFAULT, OB_FMT_DELAY_MAX);
   at = jput(out, cap, at, b);

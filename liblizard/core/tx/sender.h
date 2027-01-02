@@ -1,12 +1,12 @@
 // ai: The app's sender (2026-10-01): lizard-web/send-worker.mjs natively, the C on the CPU (NEON). One thread makes each
-// ai: frame's blocks in order (a file's ids by XferTx's schedule, or the test stream's from a random first id, BLAKE3 of
+// frame's schedule descriptor or CPU fallback blocks (the test stream starts at a random ID and uses BLAKE3 of
 // ai: each id, as the page's); a few painters, each with its own codec (src/lizard_phy.c keeps its scratch in the codec),
 // ai: encode and paint them ahead (lizard_encode, lizard_paint_grey: grey with the margin, the pilots' count the
 // ai: frame's number mod 4) into the GPU painter's frame ring (2026-10-07), or the GPU paints them (painter, below);
 // ai: the app takes them in order (take, takeSlot) and puts them on the screen at the display's pace.
 // ai: A file's source blocks (2026-11-16): solved by the transfer's CPU workers at the first configure; where the GPU paints and
 // ai: holds the file, each source block's symbols go up as it is made and the GPU makes every frame's blocks from their ids
-// ai: (gpu_stream.h; read back where the CPU paints later), else the CPU's encoders; the stats' rq and rqWhy say which.
+// ai: (gpu_stream.h; read back where the CPU paints later), else the CPU's encoders; the stats' fountain and fountainWhy say which.
 // ai: A stream file played (2026-11-18, play): a .lizard of frames painted ahead (stream_export.h) shown in turn and
 // ai: looped at its fps, nothing painted: its frames unpacked on the CPU into the same ring by the upload path, so every
 // ai: host (the desktop presenter's slots, the phone's and the C API's take) shows them as it shows painted ones.
@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "gpu_stream.h"
+#include "gpu_schedule.h"
 #include "gpu_painter.h"
 #include "gpu_zstd.h"
 #include "lizfile.h"
@@ -208,7 +209,15 @@ class Sender {
  private:
   std::atomic<uint32_t> ink_{0}, paper_{0xffffffu};
   // ai: delay: the largest of the frame's places' Refresh delays, which its border's word states with the fps (src/fmt.h)
-  struct Job { uint64_t seq; std::vector<uint8_t> blocks; int data; int delay = 1; };
+  struct Job {
+    uint64_t seq;
+    std::vector<uint8_t> blocks;
+    int data;
+    int delay = 1;
+    bool headers = false;
+    PacketFrame frame{};
+    std::shared_ptr<const RefreshLayout> layout{};
+  };
   void stopAll();
   void produce();
   void paint(int k);
@@ -239,7 +248,7 @@ class Sender {
   uint64_t playBase_ = 0;          // ai: the count at the configure whose frames show the stream's picture 0
 
   std::unique_ptr<XferTx> xfer_;
-  uint32_t nextId_;                 // ai: the test stream's next bare id (a random first one)
+  uint64_t nextId_;                 // ai: the test stream's next bare id (a random first one)
   uint64_t testToi_ = 1;            // ai: and its TOI (48 bits), random and nonzero at each start, as any send's
   TxFormat fmt_;
   int n_ = 0, side_ = 0, width_ = 0, gap_ = 0, blocks_ = 0, blockBytes_ = 0, gen_ = 0;
@@ -276,10 +285,12 @@ class Sender {
   // ai: who makes a file's blocks (decided at the first configure that gets that far): the GPU from the CPU's solved
   // ai: source blocks (stream_), or the CPU's encoders; why not the GPU. The destructor lets the transfer's workers go before
   // ai: the stream (a worker waits in its put)
-  enum { RQ_NONE, RQ_CPU, RQ_GPU };
-  std::atomic<int> holder_{RQ_NONE};
-  std::string rqWhy_;
+  enum { FOUNTAIN_NONE, FOUNTAIN_CPU, FOUNTAIN_GPU };
+  std::atomic<int> holder_{FOUNTAIN_NONE};
+  std::string fountainWhy_;
   std::unique_ptr<GpuStream> stream_;
+  std::unique_ptr<GpuSchedule> scheduler_;
+  std::shared_ptr<const RefreshLayout> layout_;   // immutable while queued, under mu_
 };
 
 }  // namespace lizard
