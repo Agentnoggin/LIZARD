@@ -1,227 +1,307 @@
 # liblizard
 
-LIZARD transfers files from a screen to a camera using a luminance-only animated barcode.
-Each frame carries LDPC-coded blocks in its FFT coefficients. A 376-byte block has a 12-byte
-header and 364 bytes of payload. A CRC-64 protects the block, and BLAKE3 verifies the whole file.
+liblizard turns bytes into pictures and camera frames back into verified files.
+Use the [C API](include/lizard.h) from a native application, the [Kotlin binding](bindings/kotlin/)
+on the JVM or Android, or the [WebAssembly binding](bindings/wasm/) in JavaScript.
 
-All three header fields are little-endian. Bytes 0–3 hold the full unsigned Wirehair V3 packet ID,
-bytes 4–5 hold the source block number, and bytes 6–11 hold the transfer object identifier (TOI).
-Source block 65,535 is reserved for control packets. Its packet ID 0 identifies the session header.
+If you want to run the apps, start with the [project README](../README.md).
+For the bytes on the wire, see the [format guide](../docs/format.md).
 
-One C API (`include/lizard.h`), three bindings over it:
+## Choose an entry point
 
-| | what | where |
-|---|---|---|
-| C | the shared library: `liblizard.so` (Linux, Android), `lizard.dll` (Windows: cross-built from Linux, not yet run) | `include/`, `api/` |
-| WebAssembly | one ES module and its `.wasm` in two builds (WebAssembly SIMD with wasm exceptions; WebAssembly 1.0 for engines without them), no threads, no GPU (the web app's own threaded module beside it: Build) | `bindings/wasm/` |
-| Kotlin | a JVM library (desktops; its natives Linux x86-64 only), and an AAR (Android, arm64, the GPU files in it) | `bindings/kotlin/` |
+| What your application already has | What to use |
+| --- | --- |
+| A display size and a target frame rate | `liz_pick` and `liz_geometry_of` choose a format and give its pixel dimensions. |
+| A file and a place to show frames | `liz_sender` prepares a sequence of frames on background threads. |
+| A camera managed by LIZARD | `liz_session` handles capture, decoding, storage, and delivery. |
+| Your own source of camera frames | `liz_receiver` processes the frames on CPU workers or the GPU. |
+| Your own event loop and pixel buffers | `liz_encoder_paint` and `liz_decode` handle one frame at a time on the CPU. |
+| Your own frame codec or a packet transport | `liz_tx` produces packets. `liz_rx` consumes verified packets and checks file integrity. |
 
-macOS has no preset.
+The low-level codec is stateless between pictures. The **transfer** keeps track of
+which packets have arrived and which chunks are complete. Reuse the transfer across
+frames, even if the picture format changes.
 
-The Kotlin binding's sources are also compiled into the desktop app, whose own JNI library carries the receive
-session's natives (`api/jni_session.cpp`, registered at its load), so `dev.lizard.Session` is one JNI surface for every
-app.
+## Try a transfer in memory
 
-Beside them, `kotlin/` holds plain-JVM code the apps use, compiled into both the Android app and the desktop app with
-their shared UI (`../lizard-ui`): `Lib.kt` (`dev.lizard.lib`), the C's format numbers (`Ladder`) and the senders'
-bundle and its reader (`Bundle`, `tarEach`, `untar`: `api/tar.cpp`), how several files or a folder become one transfer
-(a tar, `research/SPEC.md` 9.6) and how a receiver unpacks one, through the natives each app's library registers
-(`api/jni_lib.cpp`); and `Readout.kt`, the receive screen's words and figures.
+After building the [WebAssembly modules](#webassembly), run this example as an ES module
+from `liblizard/`. It sends a short text file through the actual pixel encoder and decoder.
+No camera, GPU, or server is required.
 
-## Layers
+```js
+import { init, Sender, Receiver } from "./bindings/wasm/index.mjs"
 
-1. **Format arithmetic.** A format is its size (1 to 96, the version its word states: 16 to 1,536 sub-channels, 16 x
-   the size; a symbol of it carries `liz_blocks_for` blocks, the default senders' layout's count, and `liz_tiers_for`
-   gives that layout by code rate: each rate's blocks and the slots a block of it takes; `liz_tiers_share` the same at
-   a sender's own shares, thousandths a rate, each rounded to whole blocks, the 6/7 or the largest filling the rest,
-   a rate at 0 given blocks only where no fill exists without them; `liz_tiers_default` the default senders' shares), a ring (the border: 64, 128 or 256 cells, the 128 by default), the
-   pictures a second the sender paints (1 to 240, which every frame's word states with its slowest block place's
-   Refresh delay, 1 to 30), and one code or two side by side.
-   `liz_geometry_of` gives what it paints; `liz_room_for` and `liz_pick` the room a symbol needs on a display and the
-   most blocks that fit a room.
-2. **The per-frame codec**, on the CPU (NEON on arm64; on x86-64 the x86-64-v2 level, with AVX2 forms chosen at run
-   time; WebAssembly SIMD in the wasm build, scalar elsewhere and in the wasm MVP build).
-   `liz_encoder_paint`: a frame's blocks to its picture, grey or four bytes a pixel, the frame's count for the pilots.
-   `liz_decode`: a captured image, or one region of it (`liz_layout_rects`: the centre square, or the two halves of a
-   2:1 region), to its verified blocks, at the layout its own word states; nothing carries from frame to frame.
-3. **The transfer.** `liz_tx`: a file (or the test stream) to each frame's blocks. `liz_rx`: a frame's verified blocks
-   in, the file out once every source block is decoded and the file's BLAKE3 root checked (a file that fails is
-   refused whole and received again), in memory or under a directory. Refresh, for a sender that paints frames of its
-   own: `liz_refresh_places` lays the four rates' delays on a format's block places, and `liz_refresh_held` says which
-   blocks of a frame repeat the frame before's (the rule `liz_sender` follows).
-4. **The engines** (native builds): `liz_receiver` decodes camera frames on its own threads (the GPU decoder through
-   Vulkan in batches, or Metal on Apple's systems, else the C on a pool) into a transfer; `liz_sender` paints frames
-   ahead on its own threads (the GPU's encoder, else the C). The GPU paths read their kernels and nets from an assets
-   directory (`share/lizard` as installed: SPIR-V for Vulkan, the Metal Shading Language for Metal); with none, or no
-   GPU device that runs them, the CPU does the work. Vulkan is loaded at run time; Metal is the system's.
-5. **The receive session** (desktop systems and Android; `core/rx/session.h`, the cameras in `core/cam/`):
-   `liz_session` drives a camera of the system's (UVC through V4L2, Media Foundation or AVFoundation; GenICam cameras,
-   USB3 Vision and GigE Vision, through Aravis 0.8 loaded at run time on the desktop systems, `LIZ_ARAVIS`, else the
-   library's own folder, then the system's; Android's back cameras through Camera2's NDK, the camera's own buffer
-   sampled in place by the GPU decoder; a phone streaming to the machine, over a tether or as an Android Open Accessory
-   through libusb-1.0 loaded at run time, `LIZ_LIBUSB`, else the library's own folder, then the system's; a `.lizard`
-   replay played as a camera; an image or a video file played as a camera, `file:<path>`, each of its frames decoded
-   (never cropped: whole at 1:1, at 2:1 cut in half along its long side), or a list of them played in order as one stream, `file:` and the paths one a line (a folder its files in their
-   paths' order),
-   through FFmpeg's decoding libraries loaded at run time, `LIZ_FFMPEG`, else the library's own folder, then the
-   system's, built by `ffmpeg/build.sh`; the simulated camera of `LIZ_CAMERA_SIM`) into a receiver, and does
-   around it what every receiving app does: the phase a screen shows, the camera's settings kept per camera, a verified
-   file taken out of the store into the data folder's `kept/` for the app to place (`liz_kept`, `liz_kept_placed`), the
-   camera stopped once a file is in, one session a data folder, Save replays, the stats and the preview; on a camera
-   that can delay a capture (Android's, a GenICam camera on its software trigger) the phase lock (`core/rx/phase_lock`,
-   fed from the camera's capture results), on unless `liz_session_phase_lock` turns it off: on, such a camera runs at
-   most 60 captures a second; off, at any rate it lists. The LDPC's learned stop on unless
-   `liz_session_smart_decoding` turns it off (the classical decode: the GPU's every block to its cap, the C's stall
-   rule), a receiver in hand made again at the new setting. Where no lock steers the camera the GPU decoder fills its
-   batches (a launch waits for a full batch, half a second at most) rather than launching each frame as it comes.
-   Android's hooks: the app's preview surface as the camera's second stream (`liz_session_preview_window`), the PC
-   link's decoder "pc" and, process-wide with no session, its link (`liz_link`, `liz_link_pack`, `liz_link_state`) and
-   a USB accessory (`liz_usb_accessory`), refused elsewhere. A take that fails leaves the file in the store, which
-   keeps it, and is tried again at each start, a camera's close and a session's start and end. Its calls return at
-   once (the work runs in order on the session's own thread; the outcome is in its stats), the preview surface's
-   hand-over aside, which waits for the camera. Elsewhere (wasm) layer 5 says `LIZ_E_UNSUPPORTED`. The threads that
-   keep frames on time (a camera's capture, the decoder's, the sender's) raise their own scheduling priority as far as
-   a user's process may (`core/sys/priority.h`; `LIZ_PRIORITY=normal` leaves it).
+await init()
+const bytes = new TextEncoder().encode("Hello from LIZARD")
+const tx = new Sender({ name: "hello.txt", bytes }, { blocks: 30 })
+const rx = new Receiver()
 
-Errors are codes (`LIZ_E_*`) with `liz_last_error()` and `liz_last_error_code()` for the calling thread; the bindings
-throw (`LizardException` and the JVM's own, `LizardError` in JS). A handle is used from one thread at a time.
+try {
+  for (let i = 0; i < 10 && !rx.file; ++i) {
+    rx.push(tx.frame())
+  }
+  const file = rx.file
+  if (!file) throw new Error("No complete file after ten frames")
+  console.log(file.name, new TextDecoder().decode(file.bytes))
+} finally {
+  rx.free()
+  tx.free()
+}
+```
 
-The format is never frozen: a sender and a receiver need the same release (`liz_version`).
+The output is `hello.txt Hello from LIZARD`. In a real receiver, pass an `ImageData`
+object or a pixel buffer and dimensions to `push`. Keep feeding frames until `file` is
+available or the user cancels. The ten-frame limit belongs to this example.
+
+### Understand the units
+
+The API field `blocks` in a **format** is the version number, from 1 to 96.
+Each step adds 16 sub-channels. For example, `blocks: 30` selects 480 sub-channels.
+With the default rate profile that gives **73 packets** in a single square.
+Use `geometry.frameBlocks` or `liz_geometry_of` for buffer sizing.
+
+| Unit | Meaning |
+| --- | --- |
+| Ring | Border size. API values 0, 1, and 2 select 64, 128, and 256 cells. The default is 128. |
+| Code | One square. A frame may hold one square or two side by side. |
+| Block | One 376-byte packet, including its 12-byte header. The frame codec adds and checks the CRC. |
+| Source block | One independently recoverable file chunk, normally 64 MiB. |
+| Symbol | The 364-byte payload from a source or repair packet. |
+
+Use `liz_blocks_for` for a default packet count and `liz_tiers_for` for the count
+and space per coding tier. `liz_tiers_share` takes requested shares in thousandths
+and finds whole packet counts that fill the frame. `liz_tiers_default` returns the defaults.
+For a custom sender, `liz_refresh_places` maps tier delays onto packet positions and
+`liz_refresh_held` tells you which positions to repeat.
 
 ## Build
 
-From `liblizard/`, with CMake 3.22 or later:
+Run each example from `liblizard/`. The [CMake presets](CMakePresets.json) require
+CMake 3.22 or later and use `build-native/<preset>/` for build output. For app
+builds, including the GPU asset generator, see [Build LIZARD](../docs/build.md).
 
-```
-cmake --preset linux && cmake --build --preset linux && ctest --preset linux     # the host (Linux); share/lizard on install
-cmake --preset linux-asan ...                                                    # the codec, transfer and API under ASan and UBSan (no engines)
-cmake --preset jvm && cmake --build --preset jvm                                 # with the Kotlin binding's JNI (JAVA_HOME a JDK)
-source <emsdk>/emsdk_env.sh && cmake --preset wasm && cmake --build --preset wasm   # bindings/wasm/dist/lizard.*
-cmake --preset wasm-mvp && cmake --build --preset wasm-mvp                       # bindings/wasm/dist/lizard-mvp.*, WebAssembly 1.0
-./build.sh && ./build.sh mvp                                                     # the same two builds, as the repository's tree uses them
-cmake --preset windows && cmake --build --preset windows                         # lizard.dll, cross-built with MinGW-w64 (posix threads)
-cmake --preset android-arm64 && cmake --build --preset android-arm64             # the NDK at ANDROID_NDK_HOME, else $ANDROID_HOME/ndk/27.1.12297006, else ~/Android/Sdk/ndk/27.1.12297006
-```
+### Linux
 
-Two inputs of the linux preset come from other builds and are looked for when it is configured (configure again after
-making them; the configure says what it left out): ctest's `pick_table`, which holds the picker to the web sender's,
-needs Node and the wasm module (`./build.sh`, with emsdk: it writes `bindings/wasm/dist/lizard.mjs` and `build/ob.mjs`,
-the path the repository's tools import it by, which re-exports it); the GPU files installed under
-`share/lizard` are the generated tree `out/` (`../lizard-android/build.sh tools`, then `gen`).
-
-Options: `LIZ_GPU` (the GPU engines, Vulkan's or on Apple's systems Metal's; off in wasm), `LIZ_JNI`, `LIZ_TESTS`, `LIZ_SAN`, `LIZ_WASM_MVP` (the wasm build as
-WebAssembly 1.0, the `wasm-mvp` preset), `LIZ_WASM_DIST` (where the wasm build writes its module, `bindings/wasm/dist`
-by default), `LIZ_VERIFY_POINTS` (a lab build: the border finder's point scans checked against the plain scan they
-replaced, `./build.sh verify`), `LIZ_GPU_TREE` (the generated GPU
-files) and `LIZ_GPU_VARIANTS` (the decoder variants installed: all six by default). The receiver decodes with the best variant the device runs of
-those its assets hold; where they hold none it runs, `auto` decodes on the CPU (the log says why) and `gpu` fails. On a
-software Vulkan device (Vulkan's CPU type: lavapipe, SwiftShader) `auto` decodes on the CPU too, its stats' `gpuWhy`
-naming the device, and `gpu` still runs there.
-Of the variants a device runs, the receiver keeps only those that read known frames right on it: at its first start on
-a device and driver, frames painted by the codec with blocks of known bytes are decoded in each variant, each LDPC
-form and the int8 classifier, and a form that misses or corrupts a block, hangs or loses the device is left out (the
-next form, the next variant, the CPU where none passes). The outcomes are kept in the cache folder
-(`gpu-forms.json`), so later starts run nothing; without a cache folder the trial runs at every start. Every wait on
-the device is bounded: a submit not done in 4 s is a hang, and one mid-stream drops the forms in use and makes the
-device and the decoder again.
-Build trees go in `build-native/<preset>`.
-
-The bindings:
-
-```
-cd bindings/wasm && npm test                                    # after the wasm preset; LIZ_NATIVE_DUMP=<dir> to hold its paint to native's
-cd bindings/wasm && npm run test:mvp                            # the same on the MVP build, after the wasm-mvp preset
-cd bindings/kotlin && ./gradlew :lizard:test                    # after the jvm preset
-cd bindings/kotlin && ./gradlew :lizard-android:assembleRelease # the AAR
+```sh
+cmake --preset linux
+cmake --build --preset linux
+ctest --preset linux
 ```
 
-Beside the codec's module the default `./build.sh` makes the web receiver's file reader, `dist/lizard-media.mjs` and its
-`.wasm` (`lizard_media`, `LIZ_WASM_MEDIA`: the file camera's reader, `core/cam/media_source.cpp`, over FFmpeg built for
-WebAssembly by `ffmpeg/build.sh wasm`), and the web app's threaded module, `dist/lizard-mt.mjs` and its `.wasm`
-(`LIZ_WASM_THREADS`; `./build.sh mt` alone): every object built `-pthread` (threads as Web Workers over one
-SharedArrayBuffer heap, so a page that loads it is cross-origin isolated; one worker made at load, WasmFS's OPFS thread,
-and every other as the C starts a thread), WasmFS with its OPFS backend, and beside the
-codec's exports the web receiver's engine (`bindings/wasm/engine.cpp`: `core/cpu/pool.h`'s decode threads into
-`core/rx/xfer_rx.h`'s transfer, its store on OPFS) and the web sender's transfer over a picked file read where it lies
-(`bindings/wasm/send.cpp`: `liz_tx_new_read`, the pack and the spill on OPFS), and the GPU decoder over the browser's
-WebGPU in the same engine (`core/rx/receiver.h`'s GPU receiver, stepped, over `core/wg/wg_webgpu.cpp`, Emscripten's
-emdawnwebgpu port; the page asks for the device, hands over the tree as one tar, `out/web/tree.tar` from `gen/gen.mjs`
-(every variant's, the engine taking the device's best as the native receivers do), and turns the receiver from its event loop, each of the device's answers waking it, nothing in it
-blocking; the decode threads read until its forms' trial passes and again where the device fails). They are the web app's, not part of the
-package below. Every build of the codec's module also carries the GPU sender's tables for its codec
-(`bindings/wasm/tables.cpp` over `core/tx/send_tables.cpp`, the native painter's), which the web's WebGPU encoder
-paints from.
+This builds the shared library, tests, and command-line tools. To install under a
+local prefix, run `cmake --install build-native/linux --prefix "$PWD/build/install"`.
 
-For files whose solved Wirehair rows fit on the device, native and WebGPU senders use the same
-Slang pipeline. The CPU prepares the rows once, tracks frame counts and submits work. The
-`schedule` shader selects chunks, determines header positions, generates the 32-bit packet IDs and
-keeps held slots in GPU memory. The `whBlocks` shader writes complete packets into the input of
-`paint` on the same queue. The diagnostic stream uses the scheduler and generates its payload in `paint`.
+CMake checks for these optional inputs at **configure time**. If you add one later,
+run `cmake --preset linux` again and rebuild.
 
-At normal refresh, the host uploads one 64-byte schedule descriptor per GPU batch of up to 16,384
-slots. For larger batches or varying slot delays it supplies a descriptor per frame. The delay table
-changes only with the configuration. The CPU sender uses the same deterministic schedule. The packet
-order for a given seed has changed, while the header layout and receiver remain compatible.
+| Input | What it enables |
+| --- | --- |
+| Node.js and the [WebAssembly build](#webassembly) | The `pick_table` comparison with the web sender |
+| [Generated GPU assets](../docs/build.md#generate-gpu-assets) in `out/` | GPU kernels and model weights under `share/lizard` on installation |
+| [FFmpeg headers](ffmpeg/README.md) under `build/ffmpeg/linux/` | Still images and videos as receiver input |
 
-`core/tx/send_plan.h` lists the Slang modules and `gen/gen.mjs` produces `gpu/send_wgsl.mjs`.
-The browser uses Wasm packets if the rows exceed the smaller of 128 MiB and the device limits,
-or if the packet pipeline cannot start. Run `ENC=gpu node lizard-web/check_send.mjs` from the
-repository root to check WebGPU. From `liblizard`, `build-native/linux/core/tx_check whcheck 133m 240 249`
-compares Vulkan with the serial reference, including warm-up, long counters and mixed refresh delays.
+### Other native presets
 
-The wasm package holds two builds of one module. `dist/lizard.mjs` runs the codec's vector paths on WebAssembly SIMD
-and throws C++ exceptions as wasm's own (wasm exception handling); `dist/lizard-mvp.mjs` is WebAssembly 1.0 with no
-extension (the codec's scalar paths, exceptions through JS; emscripten's libc has its sign extension, bulk memory and
-saturating float-to-int lowered by binaryen, and the module is validated against the MVP feature set), for an engine
-without either. `init()` loads the SIMD build where the engine validates both SIMD and wasm exceptions (`hasSimd()`
-answers for SIMD alone) and the MVP build otherwise; `init(options, { build: "simd" | "mvp" })` names one. Both
-decode the same blocks from the same frames; the MVP build, on the codec's scalar paths, is several times slower. Both builds also
-carry the codec's own exports, Wirehair V3's and the zstd shim, which the repository's pages and tools reach through
-`sim/`; those are no interface of the package. The repository's web pages load the SIMD build alone, so they need both WebAssembly SIMD and wasm
-exceptions: of the browsers with SIMD, that leaves out Chrome 91 to 94 and Firefox 89 to 99.
+Use the same configure and build commands with the desired preset name.
 
-`npm test`'s comparison with the web sender's picker also needs `build/ob.mjs` (`./build.sh`, the default build's
-re-export); without it that test is skipped, saying why. The AAR needs the Android SDK (`ANDROID_HOME`, or `sdk.dir` in `bindings/kotlin/local.properties`)
-with the NDK 27.1.12297006 and CMake 3.22.1 in it, and the generated tree `out/`; `-PlizardVariants=f32-sg,...` packs
-some of the decoder variants, chosen among as an install's are.
+| Preset | Result and prerequisites |
+| --- | --- |
+| `linux-asan` | AddressSanitizer and UndefinedBehaviorSanitizer checks for the codec and transfer. Run `ctest --preset linux-asan`. |
+| `jvm` | JNI support for the Kotlin binding. Point `JAVA_HOME` at a JDK. |
+| `windows` | `lizard.dll` cross-compiled from Linux with POSIX-thread MinGW-w64. |
+| `android-arm64` | Arm64 native library. Use `ANDROID_NDK_HOME` or NDK 27.1.12297006 under `ANDROID_HOME/ndk/`. |
 
-## Tests
+For macOS, use the [desktop CMake build](../docs/build.md#macos-on-apple-silicon).
+The library has no dedicated macOS preset.
 
-- `api/tests/roundtrip.c` (ctest): every format's encoder, the picker against the web sender's (`api/tests/pick_ref.mjs`),
-  the test stream in every ring, a file through two codes into memory and through one into a directory, and a receive
-  session with no camera (its stats, `kept/`, the unfinished list, its data folder's lock).
-  `lizard_roundtrip --dump <dir>` writes reference frames for the wasm test.
-- `api/tests/engine.c` (by hand, on a machine with the GPU files): `lizard_engine send <assets> <gpu|cpu|auto>
-  [device]` paints a file with the sender (through the GPU's frame ring, so the assets, whichever painter) and reads
-  every frame back into memory. `<assets>` is `out/` or an install's `share/lizard`.
-- `api/tools/stream.cpp`, `lizard_stream`: stream files, a sender's frames painted ahead into a `.lizard` whose ZIP
-  comment is "LIZARD stream 1" (`core/rx/lizfile.h`), for a player that shows them in turn at their fps instead of
-  painting. `lizard_stream export FILE OUT.lizard [--blocks N] [--ring 0|1|2] [--fps F] [--codes 1|2] [--frames N |
-  --cycles L] [--painter auto|gpu|cpu] [--seed S] [--assets DIR] [--level L]` (`liz_sender_export`; by default LIZARD-128 with 480
-  sub-channels at 15 frames a second, 2.5 cycles of the file's blocks, the count odd); at two codes a picture is kept as its two squares, as
-  a 2:1 replay keeps a capture's halves. `lizard_stream check OUT.lizard [--threads N]`: every frame through the C into
-  a transfer, whether all the frames, the even ones alone and the odd ones alone each make the file whole. Any
-  receiver's Upload reads a stream as it reads a replay. `--level L` zstd's level on the CPU; where the
-  GPU paints, the GPU packs (meta.json "zstd": "gpu"). `lizard_stream play OUT.lizard [--frames N] [--threads N] [--assets DIR]`:
-  the stream played (`liz_sender_play`) and every frame taken held to the file's own picture. The C API:
-  `liz_sender_play(path)` (a sender of a stream's frames; `liz_sender_configure` takes its format, `format` may be
-  NULL), `liz_sender_stream` (its meta.json), `liz_lizard_kind(path)` (`LIZ_LIZARD_REPLAY` or `LIZ_LIZARD_STREAM`),
-  `liz_sender_export(s, path, frames, level, progress, user)` (frames 0: 2.5 cycles).
-- `api/tools/mcp.cpp`, `lizard_mcp` (`-DLIZ_MCP=OFF` leaves it out): the C API as a Model Context Protocol server,
-  JSON-RPC 2.0 a message a line on stdin and stdout (protocol versions 2025-06-18, 2025-03-26, 2024-11-05; `initialize`,
-  `ping`, `tools/list`, `tools/call`), the library in its own process, nothing listening on a port. Its tools, each over
-  layers 1 to 5 alone: `lizard_info`, `lizard_format` (a version and ring's geometry and tiers), `lizard_pick`,
-  `lizard_paint` (a frame to PNG or PGM, its picture returned), `lizard_decode` (a picture or a `.lizard` frame through
-  `liz_decode`, the test stream judged), `lizard_roundtrip` (a file or the test stream sent, painted, noised, dropped and
-  received in memory, the root compared); the receive session (`cameras`, `session_open`, `_start`, `_stop`, `_set`,
-  `_reconfigure`, `_settings`, `_stats`, `_camera`, `_preview`, `_log`, `_forget`, `_close`, `files`); the sender
-  (`sender_new`, `_configure`, `_take`, `_stats`, `_export`, `_close`); a running app through its control channel
-  (`app_connect`, `app_state`, `app_go`, `app_set`, `app_press`, `app_stats`, `app_shot`, `app_files`: the desktop app
-  started with `LIZARD_CONTROL=1`, the Android app after `adb shell setprop debug.lizard.control 1`, `app_connect` with
-  `adb` true forwarding its port; one JSON object a line on 127.0.0.1:47240, the screens' own settings and buttons, the
-  channel `lizard-ui/src/commonMain/kotlin/dev/lizard/ui/Control.kt`). A failure is a result with `isError`, its text the
-  library's error. `lizard_mcp [--assets DIR] [--data DIR] [--cache DIR]` (`LIZARD_ASSETS`, `LIZARD_DATA`; `--cache` the GPU's pipeline cache, none unless given): the assets `out/` of the
-  tree it was built in where that holds a setup, the data folder (the session's store and kept files) the user's cache
-  folder's `lizard-mcp`. A client starts it as a stdio server, e.g. `{"command": "liblizard/build-native/linux/lizard_mcp"}`.
-- `bindings/wasm/test/`, `bindings/kotlin/lizard/src/test/`: the same round trips through each binding (the Kotlin one's
-  `Session` too). The session with cameras is checked by `lizard-desktop`'s `cam_check` and `lizard_receive`.
+### WebAssembly
+
+Activate emsdk first. The first command builds everything the web app uses.
+The second adds the portable fallback for consumers of the JavaScript package.
+
+```sh
+./build.sh
+./build.sh mvp
+cd bindings/wasm
+npm test
+npm run test:mvp
+```
+
+| Module in `bindings/wasm/dist/` | Role |
+| --- | --- |
+| `lizard.mjs` | SIMD codec and transfer with WebAssembly exception handling |
+| `lizard-mvp.mjs` | Scalar WebAssembly 1.0 fallback with JavaScript exceptions |
+| `lizard-mt.mjs` | Web app engine with workers, shared memory, browser storage, and WebGPU integration |
+| `lizard-media.mjs` | [Image and video reader](ffmpeg/README.md#webassembly) loaded by the web receiver |
+
+Each module has a corresponding `.wasm` file. The npm package ships the first two.
+`init()` chooses SIMD when the runtime supports both SIMD and WebAssembly exceptions.
+Pass `init(options, { build: "mvp" })` or `init(options, { build: "simd" })` to select
+one explicitly. `hasSimd()` tests only SIMD.
+
+The `wasm` and `wasm-mvp` CMake presets build the individual library modules.
+`./build.sh` also generates the web app's format tables and `build/ob.mjs`, which
+the picker tests use. `./build.sh mt` rebuilds the threaded engine alone.
+
+The web app uses the SIMD and threaded builds. Its workers share a WebAssembly heap
+and use WasmFS with the origin private file system (OPFS) for storage.
+[Cross-origin isolation](../docs/build.md#package-the-static-site) is required.
+The [receiver worker](../lizard-web/engine-worker.mjs) starts on CPU threads and
+can switch to WebGPU after testing the device. The [sender worker](../lizard-web/send-worker.mjs)
+reads selected files on demand and prepares their Wirehair rows.
+
+### Kotlin
+
+```sh
+cmake --preset jvm
+cmake --build --preset jvm
+cd bindings/kotlin
+./gradlew :lizard:test
+./gradlew :lizard-android:assembleRelease
+```
+
+The last command builds the Android AAR. It needs the SDK, NDK 27.1.12297006,
+CMake 3.22.1, and the generated GPU tree. Set `ANDROID_HOME` or put `sdk.dir` in
+`bindings/kotlin/local.properties`. Use `-PlizardVariants=f32-sg,f32` to select
+a subset of the decoder variants.
+
+The standalone JVM binding packages Linux x86-64 natives. The desktop app also
+compiles the Kotlin sources and registers `dev.lizard.Session` in its own JNI library.
+The apps share [Kotlin utilities](kotlin/) for format selection, tar archives,
+and receiver statistics.
+
+## Runtime behavior
+
+### Transfer and verification
+
+To drive a sender yourself, create a transfer with `liz_tx_new`, `liz_tx_new_path`,
+or `liz_tx_new_read`. Call `liz_tx_next` for the number of **fresh** packets in
+each frame. Keep the previous packets for held positions. Set a deterministic
+schedule with `liz_tx_seed` before the first frame if you need repeatable tests.
+
+On receive, use `liz_layout_rects` to split a capture into one or two square regions.
+Pass only verified packets to `liz_rx_frame`. Use `liz_rx_progress` to display
+progress and `liz_rx_data` for a completed in-memory file. A directory-backed store
+can retain unfinished transfers.
+
+Wirehair V3 reconstructs each chunk on the CPU. Workers hash the recovered bytes
+immediately, then combine the saved BLAKE3 chaining values in file order. A root
+mismatch causes the receiver to collect the file again. See [the packet layout and
+verification rules](../docs/format.md#packet-layout).
+
+### Native engines
+
+The native engines use Vulkan on Linux, Windows, and Android, and Metal on macOS.
+The sender can keep its frame ring on the GPU even when the CPU paints the frames.
+Supply the generated assets when using the native presenter.
+
+With enough device memory, the GPU generates packets from solved Wirehair rows and
+paints the frames directly. If the rows exceed the budget, the CPU generates packets
+and the GPU can still paint. The receiver uses the GPU for frame processing when
+available. See [GPU selection and fallback](gpu/README.md#device-selection).
+
+### Receive sessions
+
+`liz_session` owns one data directory and serializes requests on a session thread.
+Most calls enqueue work. Read session statistics for the outcome. Handing over an
+Android preview surface waits for the camera.
+
+| Input | Backend |
+| --- | --- |
+| Webcam | V4L2 on Linux, Media Foundation on Windows, AVFoundation on macOS |
+| Android rear camera | Camera2 through the NDK, with direct buffer access on the GPU path |
+| USB3 Vision or GigE Vision | Aravis 0.8, loaded at runtime. `LIZ_ARAVIS` overrides discovery. |
+| Android phone connected to a PC | USB tether or Android Open Accessory. `LIZ_LIBUSB` overrides libusb discovery. |
+| `upload:<path>` | A `.lizard` replay or pre-rendered stream |
+| `file:<path>` | [FFmpeg media reader](ffmpeg/README.md), also available for lists of files |
+| Simulated camera | `LIZ_CAMERA_SIM` for automated checks |
+
+The session keeps settings per camera, manages phase lock, and can record replays.
+`liz_session_phase_lock` controls timing on cameras that support it.
+`liz_session_smart_decoding` changes the LDPC stopping rule and recreates an active
+receiver. Android exposes the preview surface through `liz_session_preview_window`
+and the PC link through `liz_link` and `liz_usb_accessory`.
+
+A completed file moves into `kept/` until the application places it. Use `liz_kept`
+to find pending files and `liz_kept_placed` to acknowledge placement. If a handoff
+fails, the store retains the file for another attempt.
+
+### Errors and threading
+
+Use each handle from one thread at a time. On failure, read `liz_last_error_code()`
+and `liz_last_error()` on the calling thread. The JavaScript and Kotlin bindings expose
+`LizardError` and `LizardException`. Unsupported session operations return
+`LIZ_E_UNSUPPORTED`. Timing-sensitive native threads request higher scheduling priority
+when permitted. Set `LIZ_PRIORITY=normal` to keep normal priority.
+
+## Tools and tests
+
+### Stream files
+
+After a Linux build with GPU assets, run these commands from `liblizard/`. For a
+repeatable example, use the library header as input and ask for 25 frames. Choose
+a new output filename if you already have a `demo.lizard` file.
+
+```sh
+build-native/linux/lizard_stream export include/lizard.h demo.lizard --frames 25 --assets out
+build-native/linux/lizard_stream check demo.lizard
+build-native/linux/lizard_stream play demo.lizard --assets out
+```
+
+With the default layout, expect 73 verified packets per picture and 1,825 across
+the recording. `check` tries to recover the file three ways, using all frames,
+even frames alone, and odd frames alone. `play` compares the player's output
+byte for byte against the stored frames.
+
+The [stream tool](api/tools/stream.cpp) defaults to LIZARD-128, 480 sub-channels
+and 15 fps. Without `--frames`, it records 2.5 passes through the file. It rounds
+the frame count up to an odd number. That way, a camera catching every other frame
+sees the positions it missed when the loop repeats.
+
+Export and playback use the native sender. The `check` command runs on the CPU
+and also works in a build with `LIZ_GPU=OFF`.
+
+Use `--blocks`, `--ring`, `--fps`, and `--codes` to change the layout. Choose
+`--frames` or `--cycles` for duration. `--painter`, `--seed`, and `--level` select
+the painter, scheduling seed, and CPU compression level. The corresponding C functions
+are `liz_sender_export`, `liz_sender_play`, `liz_sender_stream`, and `liz_lizard_kind`.
+
+### Model Context Protocol
+
+[`lizard_mcp`](api/tools/mcp.cpp) exposes the C API over standard input and output,
+one JSON-RPC message per line. A client launched from the repository root can use
+
+```json
+{ "command": "liblizard/build-native/linux/lizard_mcp" }
+```
+
+Call `tools/list` to discover format, painting, decoding, round-trip, session, and sender
+tools. The server accepts `--assets`, `--data`, and `--cache`. `LIZARD_ASSETS` and
+`LIZARD_DATA` also set the first two directories. Disable the build with `-DLIZ_MCP=OFF`.
+
+The optional [app control channel](../lizard-ui/src/commonMain/kotlin/dev/lizard/ui/Control.kt)
+is separate from the stdio server. Start the desktop app with `LIZARD_CONTROL=1` or
+set `adb shell setprop debug.lizard.control 1` before launching Android. `app_connect`
+uses loopback port 47240. On Android, its `adb` option sets up port forwarding.
+The app tools can read state, change settings, and exercise the same buttons as a user.
+
+### Test coverage
+
+- [Native round trips](api/tests/roundtrip.c) exercise geometry, picking, the test stream,
+  memory and directory transfers, and session storage. `lizard_roundtrip --dump DIR`
+  writes frames for the Wasm comparison. Set `LIZ_NATIVE_DUMP` for `npm test`.
+- [Fountain tests](test/fountain_test.cpp) exercise recovery and packet ordering.
+  [GPU checks](gpu/README.md#checks) compare the scheduler and packet bytes against the CPU.
+- [Engine checks](api/tests/engine.c) exercise native frame production. Run
+  `build-native/linux/lizard_engine send out gpu` with generated assets.
+- [WebAssembly tests](bindings/wasm/test/) and [Kotlin tests](bindings/kotlin/lizard/src/test/)
+  exercise the bindings. [Desktop camera tests](../docs/build.md#check-the-receiver-without-a-camera)
+  cover capture and session integration.
+
+### Build options
+
+`LIZ_GPU`, `LIZ_JNI`, `LIZ_TESTS`, `LIZ_MCP`, and `LIZ_SAN` select components and
+instrumentation. `LIZ_GPU_TREE` sets the generated asset path and `LIZ_GPU_VARIANTS`
+controls the installed variants. `LIZ_WASM_DIST` sets the module output directory.
+`LIZ_WASM_MVP`, `LIZ_WASM_THREADS`, and `LIZ_WASM_MEDIA` select Wasm targets.
+`LIZ_VERIFY_POINTS` enables the border point comparison used by `./build.sh verify`.

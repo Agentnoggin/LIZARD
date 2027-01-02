@@ -1,64 +1,89 @@
-# FFmpeg for the file camera
+# Image and video input
 
-The receivers can play an image or a video file in place of a camera (`../core/cam/media.cpp`, the camera id
-`file:<path>`; the web receiver's File). They read it through one reader (`../core/cam/media_source.cpp`) over FFmpeg's
-decoding libraries, which `build.sh` builds from the pinned release:
+LIZARD can decode a saved picture or video using the same receiver that reads a live
+camera. Choose **File** on the web or pass `file:<path>` to the native receiver.
+Use the [replay reader](../../docs/using-lizard.md#read-a-recording) for `.lizard` files.
 
-| | |
-|---|---|
-| Release | FFmpeg 9.0.2 |
-| Source | https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz |
-| SHA-256 | `8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e` |
-| Licence | GNU Lesser General Public License 2.1 or later (configured with no GPL or non-free part) |
-| Libraries | libavutil, libavcodec, libavformat, shared (static for WebAssembly) |
-| Windows and WebAssembly | zlib 1.3.1 (https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz, SHA-256 `9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23`), built in |
+The [media reader](../core/cam/media_source.cpp) uses three FFmpeg libraries to open
+local files and decode video frames. The LIZARD build disables FFmpeg networking,
+command-line programs, and unrelated codecs.
 
-The tarballs are fetched once into `../.tools/ffmpeg/` and refused where their SHA-256 is not the pinned one. The source
-is built unmodified.
+## Supported inputs
 
-## Building
+A container and the codec of its video track must both be supported. For example,
+an MP4 containing H.264 can be read, while the `.mp4` extension alone tells you
+little about the track inside.
 
-```
-liblizard/ffmpeg/build.sh linux      # ../build/ffmpeg/linux     the host's gcc, the system's zlib
-liblizard/ffmpeg/build.sh windows    # ../build/ffmpeg/windows   MinGW-w64, cross from Linux
-liblizard/ffmpeg/build.sh android    # ../build/ffmpeg/android   the NDK's clang, arm64, API 29, 16 KB pages
-liblizard/ffmpeg/build.sh macos      # ../build/ffmpeg/macos     on a Mac, arm64
-liblizard/ffmpeg/build.sh wasm       # ../build/ffmpeg/wasm      Emscripten's emcc: static, no threads, no assembly, WebAssembly SIMD
-```
+| Input | Enabled formats |
+| --- | --- |
+| Containers | MP4, QuickTime, Matroska, WebM, AVI, MPEG-TS, FLV, IVF |
+| Elementary streams | H.264, HEVC, MPEG-4 Part 2, MJPEG |
+| Video codecs | H.264, HEVC, VP8, VP9, MPEG-4 Part 2, MPEG-1, MPEG-2, Motion JPEG, ProRes |
+| Images | PNG, APNG, JPEG, BMP, TIFF, WebP, GIF |
 
-Each output holds `include/` (the headers the reader compiles against), the libraries (`lib/`, `bin/` on Windows;
-also `jniLibs/arm64-v8a/` for Android; `libz.a` beside them for WebAssembly), `configuration.txt` (the configure line, the build machine's paths named by
-role) and `licenses/` (the licence texts the apps carry). x86 assembly is built where nasm is on the PATH. About one to
-three minutes a platform.
+The reader produces eight-bit brightness samples. It scales down 10- and 12-bit video
+and converts RGB or palette images using the weighted sum $(77R+150G+29B)/256$.
+A still image gives the decoder one opportunity to recover packets. For video, the
+reader waits for space in the queue so the decoder can inspect every frame in order.
 
-The configuration turns everything off but reading local files and decoding these formats:
+The native [file camera](../core/cam/media.cpp) accepts multiple paths, one per line
+after `file:`. A directory contributes its files in path order. In 1:1 mode the reader
+uses the full frame. In 2:1 mode it splits the frame along its long dimension.
 
-- Containers: MP4 and QuickTime, Matroska and WebM, AVI, MPEG-TS, FLV, IVF, raw H.264, HEVC and MPEG-4, MJPEG.
-- Video: H.264, HEVC, VP8, VP9, MPEG-4 Part 2, MPEG-1 and MPEG-2, Motion JPEG, ProRes.
-- Images: PNG and APNG, JPEG, BMP, TIFF, WebP, GIF.
+## Build
 
-## Use
+Run the command for your target from the repository root **before** configuring
+the native library. The [build script](build.sh) caches the verified source archives
+in `liblizard/.tools/ffmpeg/`. It builds unmodified sources into
+`liblizard/build/ffmpeg/<target>/`. An optional second argument sets another output path.
 
-`../core/CMakeLists.txt` compiles the reader against `../build/ffmpeg/<platform>/include` where it exists
-(`LIZ_FFMPEG_DIR` names another), defining `LIZ_HAVE_FFMPEG`; without it the file camera says the build reads no
-images or videos. The libraries are loaded at run time: from `LIZ_FFMPEG`'s folder alone where it is set (set and
-empty: none), else from the folder of the library holding the core, then by the system's search. The apps carry them beside their native
-library: the desktop packages (`../../lizard-desktop/build.gradle.kts`) and the APK (`../../lizard-android/`).
+| Command | Toolchain and output |
+| --- | --- |
+| `liblizard/ffmpeg/build.sh linux` | Host GCC, system zlib, shared libraries in `lib/` |
+| `liblizard/ffmpeg/build.sh windows` | MinGW-w64 on Linux, bundled zlib, DLLs in `bin/` |
+| `liblizard/ffmpeg/build.sh android` | NDK Clang, Arm64 API 29, 16 KiB page alignment, copies in `jniLibs/arm64-v8a/` |
+| `liblizard/ffmpeg/build.sh macos` | Apple Silicon, system Clang, shared libraries using `@loader_path` |
+| `liblizard/ffmpeg/build.sh wasm` | Emscripten, SIMD, static libraries including zlib, single-threaded |
 
-For the web the same reader is linked with the static WebAssembly build into a module of its own,
-`../bindings/wasm/dist/lizard-media.mjs` and its `.wasm` (`../CMakeLists.txt` `lizard_media`, made by `../build.sh`
-beside the codec's module, which builds FFmpeg for it first where it is missing). The web receiver loads it in a worker
-when a file is played, mounting the picked file read-only so that it is read as FFmpeg asks and never copied whole.
-No SharedArrayBuffer and no threads: FFmpeg decodes on the worker's one thread.
+Each build also produces `include/`, `configuration.txt`, and `licenses/`.
+Install NASM before building to enable x86 assembly.
 
-Frames are decoded to their luma plane at 8 bits (10- and 12-bit video scaled down; RGB and palette images
-converted as (77 R + 150 G + 29 B) / 256). An image is one frame; a video's frames are handed over in order, none
-dropped: the receiver waits for room for each where a camera's frame would be skipped.
+## Native loading
+
+[Core CMake](../core/CMakeLists.txt) looks for `include/libavformat/avformat.h`
+under the target's FFmpeg directory. Set `LIZ_FFMPEG_DIR` at configure time to
+use a different build. When the header is absent, the rest of the receiver can build
+without image and video input. Reconfigure and rebuild after supplying the headers.
+
+At runtime, the reader looks beside the native LIZARD library and then uses the system
+library search path. Set `LIZ_FFMPEG` to restrict the search to a directory. Setting
+it to an empty string disables media input. If the build has headers but a file fails
+to open, check that all three shared libraries are present and match the expected
+major versions.
+
+## WebAssembly
+
+[`liblizard/build.sh`](../build.sh) builds the FFmpeg Wasm target if needed, then
+links the reader into `bindings/wasm/dist/lizard-media.mjs` and `lizard-media.wasm`.
+The receiver loads this module in a worker when you select a file. It mounts the
+file read-only and reads on demand, keeping memory use independent of a full copy
+of the input. The media module itself uses one thread. The rest of the web app
+uses a separate threaded engine.
 
 ## Source offer
 
-The libraries are FFmpeg's, unmodified, built by `build.sh` from the release named above with the configuration in
-`configuration.txt`. Being shared libraries loaded at run time, they can be replaced by any compatible build of the
-same major versions (libavutil 61, libavcodec 63, libavformat 63). The web's module links them statically; its own
-source and build (`../bindings/wasm/media.cpp`, `../core/cam/media_source.cpp`, `../CMakeLists.txt` `lizard_media`) are
-in this repository, so it can be built again against a modified FFmpeg.
+The build uses [FFmpeg 9.0.2](https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz)
+under LGPL 2.1 or later, with GPL and nonfree components disabled. Windows and
+WebAssembly also build [zlib 1.3.1](https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz).
+The script checks these SHA-256 values before extraction.
+
+| Archive | SHA-256 |
+| --- | --- |
+| `ffmpeg-9.0.2.tar.xz` | `8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e` |
+| `zlib-1.3.1.tar.gz` | `9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23` |
+
+Native applications load replaceable shared libraries, with ABI majors 61 for
+`libavutil`, 63 for `libavcodec`, and 63 for `libavformat`. To relink the static
+web module against modified libraries, use the [Wasm entry point](../bindings/wasm/media.cpp),
+[reader](../core/cam/media_source.cpp), and [`lizard_media` target](../CMakeLists.txt).
+The generated `configuration.txt` records the build flags.
